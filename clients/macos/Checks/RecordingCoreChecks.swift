@@ -5,6 +5,25 @@ import Darwin
 
 final class RecordingCoreChecks {
     var folders: [URL] = []
+
+    func checkAudioSessionIsolation() throws {
+        // CaptureEngine belongs to the app executable. Run its device-free check in place.
+        let app = Process()
+        app.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+            .deletingLastPathComponent().appendingPathComponent("ZSirCapture")
+        app.arguments = ["--check-audio-session-isolation"]
+        do {
+            try app.run()
+            app.waitUntilExit()
+            guard app.terminationReason == .exit, app.terminationStatus == 0 else {
+                throw RecordingError("CaptureEngine check exited with status \(app.terminationStatus)")
+            }
+        } catch {
+            print("FAIL: audio session isolation: \(RecordingError.describe(error))")
+            throw error
+        }
+        print("PASS: audio session interruption does not stop recording")
+    }
     private func temporaryFolder() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
@@ -921,6 +940,7 @@ func unwrap<T>(_ value: T?) throws -> T {
             try await RecordingCoreChecks.checkFaultInjection()
             return
         }
+        try checks.checkAudioSessionIsolation()
         try await checks.testDesktop5KPreservesPixels()
         try await checks.testEncoderPreparationBeforeEpoch()
         try await checks.testNonGridStopKeepsFinalFrame()

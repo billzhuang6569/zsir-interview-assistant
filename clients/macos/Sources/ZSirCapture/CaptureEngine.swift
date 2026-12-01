@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import OSLog
 import ScreenCaptureKit
 import RecordingCore
 
@@ -110,6 +111,9 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         watch.resume()
     }
     private let session = AVCaptureSession()
+    private let audioSession = AVCaptureSession()
+    private let logger = Logger(subsystem: "ZSirCapture", category: "capture")
+    private(set) var audioSessionInterruptions: UInt64 = 0
     private var stream: SCStream?
     private var camera: RecordingTrack?
     private var desktop: RecordingTrack?
@@ -161,18 +165,31 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     deinit { releaseResources() }
 
     private func watchInterruptions() {
-        for name in [Notification.Name("AVCaptureSessionRuntimeErrorNotification"), Notification.Name("AVCaptureSessionWasInterruptedNotification")] {
-            let center = NotificationCenter.default
+        let center = NotificationCenter.default
+        for name in [AVCaptureSession.runtimeErrorNotification, AVCaptureSession.wasInterruptedNotification] {
             let observer = center.addObserver(forName: name, object: session, queue: nil) { [weak self] _ in
-                self?.mediaQueue.async { [weak self] in self?.fail("摄像头或话筒采集被中断，正在保存已有素材") }
+                self?.mediaQueue.async { [weak self] in self?.fail("摄像头采集被中断，正在保存已有素材") }
             }
             observers.append((center, observer))
+            let audioObserver = center.addObserver(forName: name, object: audioSession, queue: nil) { [weak self] notification in
+                let error = (notification.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription
+                self?.mediaQueue.async { [weak self] in
+                    self?.noteAudioSessionInterruption(error ?? "话筒采集被中断")
+                }
+            }
+            observers.append((center, audioObserver))
         }
-        let center = NSWorkspace.shared.notificationCenter
-        let observer = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let observer = workspaceCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
             self?.mediaQueue.async { [weak self] in self?.fail("系统即将睡眠，正在保存已有素材；唤醒后请检查素材") }
         }
-        observers.append((center, observer))
+        observers.append((workspaceCenter, observer))
+    }
+
+    // Called on mediaQueue, which also writes the final report.
+    func noteAudioSessionInterruption(_ message: String = "话筒采集被中断") {
+        audioSessionInterruptions += 1
+        logger.warning("Microphone capture interrupted (\(self.audioSessionInterruptions)): \(message, privacy: .public)")
     }
     private var activeWriters: [(String, RecordingTrack)] {
         var result: [(String, RecordingTrack)] = []
@@ -273,6 +290,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 await withCheckedContinuation { continuation in
                     mediaQueue.async { [self] in cameraClock = session.synchronizationClock; continuation.resume() }
                 }
+                try await sessionWork { [self] in audioSession.startRunning() }
             }
             guard recordingAdmissionOpen() else { throw RecordingError("录制设备启动已取消") }
             if let stream { try await stream.startCapture() }
@@ -292,7 +310,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 throw error
             }
             if let stream { try? await stream.stopCapture() }
-            if mode.includesCamera { try? await sessionWork { [self] in session.stopRunning() } }
+            if mode.includesCamera { try? await sessionWork { [self] in stopCameraSessions() } }
             try? TakeFiles.writeReport(["state": "start_failed", "mode": mode.rawValue, "stealthInCapture": stealthInCapture, "error": RecordingError.describe(error)], in: take)
             stream = nil
             releaseResources()
@@ -392,40 +410,33 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         devices["camera"] = videoDevice.localizedName
         devices["microphone"] = audioDevice?.localizedName ?? "none"
         try await sessionWork { [self] in
-                session.beginConfiguration()
-                defer { session.commitConfiguration() }
-                for input in session.inputs { session.removeInput(input) }
-                for output in session.outputs { session.removeOutput(output) }
-                if !previewOnly {
-                    if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
-                    else { session.sessionPreset = .high }
-                }
-                for device in (previewOnly ? [videoDevice] : [videoDevice] + [audioDevice].compactMap { $0 }) {
-                    let input = try AVCaptureDeviceInput(device: device)
-                    guard session.canAddInput(input) else { throw RecordingError("设备不可用：\(device.localizedName)") }
-                    session.addInput(input)
-                }
-                if !previewOnly, videoDevice.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }) {
-                    try videoDevice.lockForConfiguration()
-                    videoDevice.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
-                    videoDevice.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
-                    videoDevice.unlockForConfiguration()
-                }
-                let dimensions = CMVideoFormatDescriptionGetDimensions(videoDevice.activeFormat.formatDescription)
-                devices["cameraFormat"] = ["width": Int(dimensions.width), "height": Int(dimensions.height),
-                    "minimumFrameSeconds": videoDevice.activeVideoMinFrameDuration.seconds,
-                    "maximumFrameSeconds": videoDevice.activeVideoMaxFrameDuration.seconds]
-                let video = AVCaptureVideoDataOutput()
-                video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
-                video.alwaysDiscardsLateVideoFrames = true
-                video.setSampleBufferDelegate(self, queue: captureQueue)
-                let audio = AVCaptureAudioDataOutput()
-                audio.setSampleBufferDelegate(self, queue: captureQueue)
-                guard session.canAddOutput(video), previewOnly || session.canAddOutput(audio) else {
-                    throw RecordingError("无法创建摄像头与话筒输出")
-                }
-                session.addOutput(video)
-                if !previewOnly { session.addOutput(audio) }
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            for input in session.inputs { session.removeInput(input) }
+            for output in session.outputs { session.removeOutput(output) }
+            if !previewOnly {
+                if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
+                else { session.sessionPreset = .high }
+            }
+            let input = try AVCaptureDeviceInput(device: videoDevice)
+            guard session.canAddInput(input) else { throw RecordingError("设备不可用：\(videoDevice.localizedName)") }
+            session.addInput(input)
+            if !previewOnly, videoDevice.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }) {
+                try videoDevice.lockForConfiguration()
+                videoDevice.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+                videoDevice.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+                videoDevice.unlockForConfiguration()
+            }
+            let dimensions = CMVideoFormatDescriptionGetDimensions(videoDevice.activeFormat.formatDescription)
+            devices["cameraFormat"] = ["width": Int(dimensions.width), "height": Int(dimensions.height),
+                "minimumFrameSeconds": videoDevice.activeVideoMinFrameDuration.seconds,
+                "maximumFrameSeconds": videoDevice.activeVideoMaxFrameDuration.seconds]
+            let video = AVCaptureVideoDataOutput()
+            video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+            video.alwaysDiscardsLateVideoFrames = true
+            video.setSampleBufferDelegate(self, queue: captureQueue)
+            guard session.canAddOutput(video) else { throw RecordingError("无法创建摄像头输出") }
+            session.addOutput(video)
         }
         if previewOnly {
             try await sessionWork { [self] in
@@ -439,7 +450,30 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                     connection.videoMinFrameDuration = CMTime(value: 1, timescale: 10)
                 }
             }
+        } else if let audioDevice {
+            try await sessionWork { [self] in
+                audioSession.beginConfiguration()
+                defer { audioSession.commitConfiguration() }
+                // AVAudioSession routing controls are unavailable on native macOS.
+                #if os(iOS) || os(tvOS)
+                audioSession.usesApplicationAudioSession = false
+                #endif
+                for input in audioSession.inputs { audioSession.removeInput(input) }
+                for output in audioSession.outputs { audioSession.removeOutput(output) }
+                let input = try AVCaptureDeviceInput(device: audioDevice)
+                guard audioSession.canAddInput(input) else { throw RecordingError("设备不可用：\(audioDevice.localizedName)") }
+                audioSession.addInput(input)
+                let audio = AVCaptureAudioDataOutput()
+                audio.setSampleBufferDelegate(self, queue: captureQueue)
+                guard audioSession.canAddOutput(audio) else { throw RecordingError("无法创建话筒输出") }
+                audioSession.addOutput(audio)
+            }
         }
+    }
+
+    private func stopCameraSessions() {
+        audioSession.stopRunning()
+        session.stopRunning()
     }
 
     private static func idlePreviewDimensions(width: Int, height: Int) throws -> (width: Int, height: Int) {
@@ -525,16 +559,18 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         let ready = !writers.isEmpty && writers.allSatisfy { $0.1.videoSamples > 0 && (!$0.1.includesAudio || $0.1.audioSamples > 0) }
         let status = "正在写入本机 · 丢帧 \(writers.reduce(0) { $0 + $1.1.droppedVideo })"
         DispatchQueue.main.async { [weak self] in self?.onUpdate?(status, ready, seconds) }
-        if seconds > 12 && !ready {
-            fail("12 秒内未收到所选机位的完整音视频；请检查设备权限和所选设备后重试")
+        if seconds > 12 && writers.contains(where: { name, writer in
+            writer.videoSamples == 0 || (name == "desktop" && writer.includesAudio && writer.audioSamples == 0)
+        }) {
+            fail("12 秒内未收到所选机位的画面或所选屏幕的系统声音；请检查设备权限和所选设备后重试")
             return
         }
         if let camera, seconds > 12 && seconds - camera.lastCapturedVideoSeconds > 8 {
             fail("摄像头超过 8 秒没有新画面，正在保留已有素材")
             return
         }
-        if seconds > 12, let stalledAudio = writers.first(where: { $0.1.includesAudio && seconds - $0.1.lastAudioSeconds > 8 }) {
-            fail("\(stalledAudio.0) 音频超过 8 秒没有新数据，正在保留已有素材")
+        if seconds > 12, let desktop, desktop.includesAudio, seconds - desktop.lastAudioSeconds > 8 {
+            fail("desktop 音频超过 8 秒没有新数据，正在保留已有素材")
             return
         }
         do {
@@ -738,7 +774,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             previewEnabled = false
             if let stream { try? await stream.stopCapture() }
             stream = nil
-            if mode.includesCamera { try await sessionWork { self.session.stopRunning() } }
+            if mode.includesCamera { try await sessionWork { self.stopCameraSessions() } }
             releaseResources()
             return
         }
@@ -751,7 +787,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 catch { issue = RecordingError.describe(error) }
             }
             if mode.includesCamera {
-                do { try await sessionWork { [self] in session.stopRunning() } }
+                do { try await sessionWork { [self] in stopCameraSessions() } }
                 catch { issue = issue ?? RecordingError.describe(error) }
             }
             return issue
@@ -806,6 +842,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                         "profile": profile.rawValue, "quality": quality.rawValue, "qualityVersion": 1, "systemAudio": systemAudio,
                         "durationSeconds": Date().timeIntervalSince(startedAt),
                         "admissionOverflowEvents": totalAdmissionOverflowEvents,
+                        "audioSessionInterruptions": audioSessionInterruptions,
                         "tracks": Dictionary(uniqueKeysWithValues: writers.map { ($0.0, self.metrics($0.1)) }),
                         "note": "封装完成不代表实机验收通过；需听检、检查首尾、Final Cut Pro 导入和长时同步。"
                     ]
@@ -816,6 +853,17 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                     if issues.values.isEmpty { continuation.resume() }
                     else { continuation.resume(throwing: RecordingError(issues.values.joined(separator: "\n"))) }
                 }
+            }
+        }
+    }
+
+    static func checkAudioSessionIsolation() throws {
+        let engine = CaptureEngine()
+        try engine.mediaQueue.sync {
+            engine.accepting = true
+            engine.noteAudioSessionInterruption()
+            guard engine.audioSessionInterruptions == 1, engine.accepting, engine.captureError == nil else {
+                throw RecordingError("Microphone interruption was not counted or stopped recording")
             }
         }
     }
