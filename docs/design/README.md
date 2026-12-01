@@ -1,3 +1,11 @@
+# 唯一视觉合同 · Visual Contract
+
+**[design-system.html](design-system.html) 是本项目的唯一视觉合同参考（single source of truth）。** 新界面、改界面、双平台实现，一律以它为准：品牌与墨色层级、四级来源健康色、三态管线（采集 / 写盘 / 导出）、排印（Archivo + JetBrains Mono + PingFang）、Lucide 图标、组件库与 9 屏界面规范都在其中。配套的录制可靠性架构（音频优先、单源隔离、分段+缺口）见 [`docs/milestones/`](../milestones/)。
+
+> 用浏览器打开 `docs/design/design-system.html` 查看完整设计稿。下方为历史设计记录，仅作演进参考；与合同冲突处以合同为准。
+
+---
+
 ## macOS 暗色毛玻璃修订（2026-10-21）
 
 统一使用“庄Sir采访录制助手”与 REC / Zsir 图标。小窗使用 NSVisualEffectView 原生背景模糊与暗色遮罩，保留暖橙录制按钮；内容高度驱动窗口尺寸，折叠和单/双路切换时顶部位置保持稳定。设置面板继承暗色外观。
