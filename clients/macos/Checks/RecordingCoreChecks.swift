@@ -7,11 +7,21 @@ final class RecordingCoreChecks {
     var folders: [URL] = []
 
     func checkAudioSessionIsolation() throws {
-        // CaptureEngine belongs to the app executable. Run its device-free check in place.
+        try runCaptureEngineCheck("--check-audio-session-isolation", name: "audio session isolation")
+        print("PASS: audio session interruption does not stop recording")
+    }
+
+    func checkSessionCoordinator() throws {
+        try runCaptureEngineCheck("--check-session-coordinator", name: "session coordinator")
+        print("PASS: video interruption preserves recording, recovery cancels the old deadline, and a sustained interruption stops recording")
+    }
+
+    private func runCaptureEngineCheck(_ argument: String, name: String) throws {
+        // CaptureEngine belongs to the app executable. Run its device-free checks in place.
         let app = Process()
         app.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
             .deletingLastPathComponent().appendingPathComponent("ZSirCapture")
-        app.arguments = ["--check-audio-session-isolation"]
+        app.arguments = [argument]
         do {
             try app.run()
             app.waitUntilExit()
@@ -19,10 +29,9 @@ final class RecordingCoreChecks {
                 throw RecordingError("CaptureEngine check exited with status \(app.terminationStatus)")
             }
         } catch {
-            print("FAIL: audio session isolation: \(RecordingError.describe(error))")
+            print("FAIL: \(name): \(RecordingError.describe(error))")
             throw error
         }
-        print("PASS: audio session interruption does not stop recording")
     }
     private func temporaryFolder() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -941,6 +950,7 @@ func unwrap<T>(_ value: T?) throws -> T {
             return
         }
         try checks.checkAudioSessionIsolation()
+        try checks.checkSessionCoordinator()
         try await checks.testDesktop5KPreservesPixels()
         try await checks.testEncoderPreparationBeforeEpoch()
         try await checks.testNonGridStopKeepsFinalFrame()

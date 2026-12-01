@@ -11,13 +11,23 @@ final class CaptureModel: ObservableObject {
     @Published var requiresRestart = false
     @Published var canStop = false
     @Published var recordedSeconds: TimeInterval = 0
-    var timecode: String {
-        let seconds = Int(max(0, recordedSeconds))
+    @Published private(set) var captureHealthy = true
+    @Published private(set) var captureFailed = false
+    @Published private(set) var droppedVideo = 0
+    @Published private(set) var writeStall: String?
+    @Published private(set) var statusMessage = ""
+    @Published private(set) var exportStatus: RecordingStatusView.ExportStatus = .idle
+    var timecode: String { Self.timecode(for: recordedSeconds) }
+    nonisolated static func timecode(for duration: TimeInterval) -> String {
+        let seconds = Int(max(0, duration))
         return String(format: "%02d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60)
     }
     @Published var error: String?
     @Published var root: URL {
-        didSet { UserDefaults.standard.set(root.path, forKey: "outputDirectory") }
+        didSet {
+            UserDefaults.standard.set(root.path, forKey: "outputDirectory")
+            if oldValue != root { pendingRecovery = [] }
+        }
     }
     @Published var lastTake: URL?
     let updates = Updates()
@@ -68,11 +78,11 @@ final class CaptureModel: ObservableObject {
     @Published var autoRecovery = false { didSet { permissions.defaults.set(autoRecovery, forKey: "autoRecovery") } }
     let settingsPreview = SettingsPreview()
     private var deviceObservers: [NSObjectProtocol] = []
-    private var autoRecoveryAttempted = false
     @Published var cameras: [DeviceOption] = []
     @Published var microphones: [DeviceOption] = []
     @Published var displays: [DeviceOption] = []
     @Published var recoverable: [RecoveryCandidate] = []
+    @Published private(set) var pendingRecovery: [RecoveryCandidate] = []
 
     func refreshDevices() {
         guard !busy else { return }
@@ -97,22 +107,36 @@ final class CaptureModel: ObservableObject {
     }
 
     func recover(_ candidate: RecoveryCandidate) {
-        guard !busy else { return }
+        recover([candidate])
+    }
+
+    func dismissRecoveryPrompt() { pendingRecovery = [] }
+
+    func recoverPendingTakes() { recover(pendingRecovery) }
+
+    private func recover(_ candidates: [RecoveryCandidate]) {
+        guard !busy, !candidates.isEmpty else { return }
+        let ids = Set(candidates.map(\.id))
+        pendingRecovery.removeAll { ids.contains($0.id) }
         busy = true
         phase = "正在恢复素材…"
-        detail = "生成新副本，保留原文件"
+        exportStatus = .exporting
         Task {
-            do {
-                let result = try await RecordingRecovery.recover(candidate)
-                lastTake = result.outputFolder
-                phase = result.errors.isEmpty ? "恢复副本已生成" : "恢复未全部完成"
-                detail = "请打开目录检查音画与可用时长"
-                if !result.errors.isEmpty { error = result.errors.joined(separator: "\n") }
-            } catch {
-                phase = "恢复失败"
-                detail = "原素材已保留，可稍后重试"
-                self.error = error.localizedDescription
+            var errors: [String] = []
+            for (index, candidate) in candidates.enumerated() {
+                detail = "正在恢复第 \(index + 1) / \(candidates.count) 条 · \(candidate.folder.lastPathComponent)"
+                do {
+                    let result = try await RecordingRecovery.recover(candidate)
+                    lastTake = result.outputFolder
+                    errors += result.errors.map { "\(candidate.folder.lastPathComponent)：\($0)" }
+                } catch {
+                    errors.append("\(candidate.folder.lastPathComponent)：\(error.localizedDescription)")
+                }
             }
+            exportStatus = errors.isEmpty ? .complete : .failed
+            phase = errors.isEmpty ? "恢复副本已生成" : "恢复未全部完成"
+            detail = errors.isEmpty ? "请打开目录检查音画与可用时长" : "原素材已保留，可在设置里重试"
+            if !errors.isEmpty { error = errors.joined(separator: "\n") }
             busy = false
             scanRecovery()
         }
@@ -474,22 +498,21 @@ final class CaptureModel: ObservableObject {
         refreshDevices()
     }
 
-    func recoverAutomaticallyIfNeeded() {
-        guard autoRecovery, !autoRecoveryAttempted, !busy else { return }
-        autoRecoveryAttempted = true
-        scanRecovery()
-        let candidates = recoverable
-        guard !candidates.isEmpty else { return }
-        busy = true; phase = "正在恢复素材…"
+    func checkForAbandonedTakes() {
+        let root = self.root
         Task {
-            for candidate in candidates {
-                do {
-                    let result = try await RecordingRecovery.recover(candidate)
-                    lastTake = result.outputFolder
-                    if !result.errors.isEmpty { error = result.errors.joined(separator: "\n") }
-                } catch { self.error = error.localizedDescription }
+            do {
+                let candidates = try await Task.detached(priority: .utility) {
+                    try RecordingRecovery.scan(root: root)
+                }.value
+                guard self.root == root else { return }
+                recoverable = candidates
+                if autoRecovery && !busy { recover(candidates) }
+                else { pendingRecovery = candidates }
+            } catch {
+                guard self.root == root, FileManager.default.fileExists(atPath: root.path) else { return }
+                self.error = error.localizedDescription
             }
-            busy = false; phase = "恢复检查完成"; detail = "原素材保留，请检查恢复副本"; scanRecovery()
         }
     }
 
@@ -533,6 +556,12 @@ final class CaptureModel: ObservableObject {
         let currentGeneration = generation
         clearPreviews()
         recordedSeconds = 0
+        captureHealthy = true
+        captureFailed = false
+        droppedVideo = 0
+        writeStall = nil
+        statusMessage = ""
+        exportStatus = .idle
         busy = true
         let idleStopped = updateIdlePreview(enabled: false)
         phase = "准备设备…"
@@ -549,8 +578,19 @@ final class CaptureModel: ObservableObject {
         recorder.onUpdate = { [weak self] status, ready, seconds in
             guard let self, self.generation == currentGeneration, self.canStop else { return }
             self.phase = ready ? "正在录制" : "等待录制数据…"
-            self.detail = status
+            self.detail = self.writeStall == nil ? status : ""
             self.recordedSeconds = seconds
+        }
+        recorder.onWriteStatus = { [weak self] drops, stall in
+            guard let self, self.generation == currentGeneration, self.canStop else { return }
+            self.droppedVideo = drops
+            self.writeStall = stall
+        }
+        recorder.onStatusChange = { [weak self, weak recorder] message, isFatal in
+            guard let self, let recorder, self.generation == currentGeneration else { return }
+            self.statusMessage = message
+            if isFatal { self.captureFailed = !self.captureHealthy || self.writeStall != message }
+            else { self.captureHealthy = recorder.sessionHealth == .healthy }
         }
         recorder.onFailure = { [weak self] message in
             guard let self, self.generation == currentGeneration else { return }
@@ -591,14 +631,21 @@ final class CaptureModel: ObservableObject {
     func stop() {
         guard canStop, let recorder = engine else { return }
         canStop = false
+        if !captureFailed && error == nil {
+            statusMessage = ""
+            writeStall = nil
+        }
+        exportStatus = .exporting
         phase = "正在保存…"
         detail = "请勿退出或拔出磁盘"
         Task {
             do {
                 try await recorder.stop()
+                exportStatus = .complete
                 phase = self.error == nil ? "录制已保存" : "素材需要检查"
                 detail = self.error == nil ? "已保存到本机 · 请检查音画后交付" : "录制曾发生异常，现有素材已保留"
             } catch {
+                exportStatus = .failed
                 phase = "素材需要检查"
                 detail = "已保留现有文件与检查报告"
                 self.error = error.localizedDescription
@@ -724,7 +771,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         edgeController = RecordingEdgeController(model: model, window: panel)
         model.observeDevices()
-        model.recoverAutomaticallyIfNeeded()
+        model.checkForAbandonedTakes()
         model.updates.busy = { [weak model] in model?.busy != false }
         model.updates.start()
         updateTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -770,6 +817,14 @@ enum CaptureApp {
             catch { print("FAIL: \(error)"); exit(1) }
         }
         let app = NSApplication.shared
+        if CommandLine.arguments.contains("--check-session-coordinator") {
+            Task {
+                do { try await CaptureEngine.checkSessionCoordinator(); exit(0) }
+                catch { print("FAIL: session coordinator: \(error)"); exit(1) }
+            }
+            app.run()
+            return
+        }
         if CommandLine.arguments.contains("--check-preview-recovery") {
             Task { do { try CaptureEngine.checkIdlePreviewDimensions(); try await CaptureModel.checkIdlePreviewFailureRecovery(); exit(0) } catch { print("FAIL preview recovery: \(error)"); exit(1) } }
             app.run(); return

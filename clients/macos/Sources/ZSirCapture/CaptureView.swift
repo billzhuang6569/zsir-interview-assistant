@@ -36,15 +36,24 @@ struct CaptureView: View {
                         .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if model.canStop || model.recordedSeconds > 0 {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(model.timecode).font(.system(size: 28, weight: .medium, design: .monospaced))
-                        .monospacedDigit().foregroundStyle(model.canStop ? accent : .secondary)
-                        .accessibilityLabel("录制时长 \(model.timecode)")
-                    Spacer()
-                    Text(model.canStop ? "15 秒无操作后收起" : "本次录制时长")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
+            RecordingStatusView(
+                captureHealthy: model.captureHealthy, writeHealthy: model.droppedVideo <= 50,
+                durationSeconds: model.recordedSeconds, statusMessage: model.statusMessage,
+                isRecording: model.canStop, captureFailed: model.captureFailed,
+                hasDrops: model.droppedVideo > 0, writeStall: model.writeStall,
+                exportStatus: model.exportStatus, accent: accent
+            )
+            if !model.pendingRecovery.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("发现 \(model.pendingRecovery.count) 条未完成录制，是否生成恢复副本？")
+                        .font(.caption).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("恢复") { model.recoverPendingTakes() }.disabled(model.busy)
+                        Button("忽略") { model.dismissRecoveryPrompt() }
+                    }.controlSize(.small)
                 }
+                .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
             }
             Picker("录制机位", selection: $model.mode) {
                 ForEach(RecordingMode.allCases) { mode in Text(mode.title).tag(mode) }
@@ -115,12 +124,85 @@ struct CaptureView: View {
         }
         .onAppear {
             model.setPreviewWindowVisible(true)
-            model.scanRecovery()
             permissions.present(for: model.mode, busy: model.busy, firstLaunch: true)
         }
         .alert("录制提示", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("知道了") { model.error = nil }
         } message: { Text(model.error ?? "") }
+    }
+}
+
+struct RecordingStatusView: View {
+    enum ExportStatus {
+        case idle, exporting, complete, failed
+    }
+
+    var captureHealthy: Bool
+    var writeHealthy: Bool
+    var durationSeconds: TimeInterval
+    var statusMessage: String
+    var isRecording: Bool
+    var captureFailed: Bool
+    var hasDrops: Bool
+    var writeStall: String?
+    var exportStatus: ExportStatus
+    var accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 14) {
+                if captureFailed || (isRecording && !captureHealthy) {
+                    indicator("采集", color: .red, status: "中断")
+                } else if isRecording {
+                    indicator("采集", color: .green, status: "正常")
+                } else {
+                    indicator("采集", color: .gray, status: "空闲")
+                }
+                if writeStall != nil {
+                    indicator("写盘", color: .red, status: "停滞")
+                } else if isRecording && hasDrops {
+                    indicator("写盘", color: .yellow, status: writeHealthy ? "有丢帧" : "丢帧超过 50")
+                } else if isRecording {
+                    indicator("写盘", color: .green, status: "正常")
+                } else {
+                    indicator("写盘", color: .gray, status: "空闲")
+                }
+                switch exportStatus {
+                case .idle: indicator("导出", color: .gray, status: "空闲")
+                case .exporting: indicator("导出", color: .green, status: "正在生成")
+                case .complete: indicator("导出", color: .green, status: "已完成")
+                case .failed: indicator("导出", color: .red, status: "需要检查")
+                }
+            }
+            if !statusMessage.isEmpty && statusMessage != writeStall {
+                Text(statusMessage).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let writeStall {
+                Text(writeStall).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if isRecording || durationSeconds > 0 {
+                let timecode = CaptureModel.timecode(for: durationSeconds)
+                HStack(alignment: .firstTextBaseline) {
+                    Text(timecode).font(.system(size: 28, weight: .medium, design: .monospaced))
+                        .monospacedDigit().foregroundStyle(isRecording ? accent : .secondary)
+                        .accessibilityLabel("录制时长 \(timecode)")
+                    Spacer()
+                    Text(isRecording ? "15 秒无操作后收起" : "本次录制时长")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func indicator(_ title: String, color: Color, status: String) -> some View {
+        HStack(spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Circle().fill(color).frame(width: 7, height: 7)
+        }
+        .help("\(title)：\(status)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(status)
     }
 }
 

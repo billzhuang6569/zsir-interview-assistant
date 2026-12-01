@@ -4,6 +4,14 @@ import OSLog
 import ScreenCaptureKit
 import RecordingCore
 
+enum SessionHealth: Equatable {
+    case healthy
+    case videoInterrupted(since: TimeInterval)
+    case audioInterrupted(since: TimeInterval)
+    case bothInterrupted(since: TimeInterval)
+    case stopping
+}
+
 final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVCaptureAudioDataOutputSampleBufferDelegate, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     // CaptureModel serializes lifecycle calls; mediaQueue coordinates bounded per-track writer owners.
@@ -69,6 +77,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         desktop?.noteIngressRejection(desktopRejected)
         for (sample, isCamera, video, arrival) in batch {
             if previewOnly { if video { preview(sample, name: isCamera ? "camera" : "desktop") }; continue }
+            if isCamera { recoverCapture(video: video) }
             do {
                 let normalized: CMSampleBuffer
                 if isCamera {
@@ -104,7 +113,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             self.admissionLock.unlock()
             if stalled {
                 watch.cancel()
-                DispatchQueue.main.async { [weak self] in self?.onFailure?("媒体处理超过 30 秒无响应，正在保留素材供恢复") }
+                self.publishFailure("媒体处理超过 30 秒无响应，正在保留素材供恢复", writeFailure: true)
             }
         }
         watchdog = watch
@@ -132,9 +141,16 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var startupBitRate = 0
     private var encoderPreparationInProgress = false
     private var startupDiagnostics: [String: Any] = [:]
+    // Interruption timestamps are owned by mediaQueue. SwiftUI reads the main-actor snapshot.
+    private var videoInterruptedSince: TimeInterval?
+    private var audioInterruptedSince: TimeInterval?
+    private var lastVideoRecoveryUptime: TimeInterval?
+    @MainActor private(set) var sessionHealth: SessionHealth = .healthy
     var onUpdate: ((String, Bool, TimeInterval) -> Void)?
     var onFailure: ((String) -> Void)?
     var onPreview: ((String, CMSampleBuffer, Date) -> Void)?
+    var onStatusChange: ((String, Bool) -> Void)?
+    var onWriteStatus: ((Int, String?) -> Void)?
     private var previewEnabled = true
     private var previewToken: UInt64 = 0
     private var previewPending: Set<String> = []
@@ -167,8 +183,14 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private func watchInterruptions() {
         let center = NotificationCenter.default
         for name in [AVCaptureSession.runtimeErrorNotification, AVCaptureSession.wasInterruptedNotification] {
-            let observer = center.addObserver(forName: name, object: session, queue: nil) { [weak self] _ in
-                self?.mediaQueue.async { [weak self] in self?.fail("摄像头采集被中断，正在保存已有素材") }
+            let observer = center.addObserver(forName: name, object: session, queue: nil) { [weak self] notification in
+                let recovered = name == AVCaptureSession.runtimeErrorNotification && notification.userInfo?[AVCaptureSessionErrorKey] == nil
+                self?.mediaQueue.async { [weak self] in
+                    guard let self else { return }
+                    if recovered { self.recoverCapture(video: true) }
+                    else if self.previewOnly { self.fail("摄像头采集被中断，正在保存已有素材") }
+                    else { self.interruptVideo() }
+                }
             }
             observers.append((center, observer))
             let audioObserver = center.addObserver(forName: name, object: audioSession, queue: nil) { [weak self] notification in
@@ -190,6 +212,51 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     func noteAudioSessionInterruption(_ message: String = "话筒采集被中断") {
         audioSessionInterruptions += 1
         logger.warning("Microphone capture interrupted (\(self.audioSessionInterruptions)): \(message, privacy: .public)")
+        guard recordingAdmissionOpen(), captureError == nil, audioInterruptedSince == nil else { return }
+        audioInterruptedSince = ProcessInfo.processInfo.systemUptime
+        publishSessionHealth(videoInterruptedSince == nil ? "话筒中断，摄像头仍在录制" : "摄像头和话筒均已中断")
+    }
+
+    private func interruptVideo(since: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard recordingAdmissionOpen(), captureError == nil, videoInterruptedSince == nil else { return }
+        videoInterruptedSince = since
+        publishSessionHealth(audioInterruptedSince == nil ? "摄像头中断，话筒仍在保存" : "摄像头和话筒均已中断")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            self?.mediaQueue.async { [weak self] in self?.expireVideoInterruption(since: since) }
+        }
+    }
+
+    private func expireVideoInterruption(since: TimeInterval) {
+        guard videoInterruptedSince == since, recordingAdmissionOpen() else { return }
+        fail("摄像头中断超过 30 秒，正在保存已录制内容")
+    }
+
+    private func recoverCapture(video: Bool) {
+        guard (video ? videoInterruptedSince : audioInterruptedSince) != nil else { return }
+        guard recordingAdmissionOpen(), captureError == nil else { return }
+        if video {
+            videoInterruptedSince = nil
+            lastVideoRecoveryUptime = ProcessInfo.processInfo.systemUptime
+            publishSessionHealth(audioInterruptedSince == nil ? "摄像头已恢复" : "摄像头已恢复，话筒仍中断")
+        } else {
+            audioInterruptedSince = nil
+            publishSessionHealth(videoInterruptedSince == nil ? "话筒已恢复" : "话筒已恢复，摄像头仍中断")
+        }
+    }
+
+    private func publishSessionHealth(_ message: String) {
+        let health: SessionHealth
+        switch (videoInterruptedSince, audioInterruptedSince) {
+        case (let video?, let audio?): health = .bothInterrupted(since: min(video, audio))
+        case (let video?, nil): health = .videoInterrupted(since: video)
+        case (nil, let audio?): health = .audioInterrupted(since: audio)
+        case (nil, nil): health = .healthy
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionHealth != .stopping else { return }
+            self.sessionHealth = health
+            self.onStatusChange?(message, false)
+        }
     }
     private var activeWriters: [(String, RecordingTrack)] {
         var result: [(String, RecordingTrack)] = []
@@ -525,7 +592,17 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         return desktopBitRate
     }
 
-    private func fail(_ message: String) {
+    private func publishFailure(_ message: String, writeFailure: Bool = false) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionHealth != .stopping else { return }
+            self.sessionHealth = .stopping
+            if writeFailure { self.onWriteStatus?(0, message) }
+            self.onStatusChange?(message, true)
+            self.onFailure?(message)
+        }
+    }
+
+    private func fail(_ message: String, writeFailure: Bool = false) {
         if startup != nil {
             startup = nil
             firstFrames.complete(.failure(RecordingError(message)))
@@ -535,13 +612,13 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             setPreviewEnabled(false)
             admissionLock.lock(); admissionOpen = false; admissionLock.unlock()
             captureError = message
-            DispatchQueue.main.async { [weak self] in self?.onFailure?(message) }
+            publishFailure(message)
             return
         }
         guard accepting else { return }
         accepting = false
         captureError = message
-        DispatchQueue.main.async { [weak self] in self?.onFailure?(message) }
+        publishFailure(message, writeFailure: writeFailure)
     }
 
     private func healthCheck() {
@@ -551,22 +628,40 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
            CGDisplayIsActive(id) == 0 || size != CGSize(width: CGDisplayPixelsWide(id), height: CGDisplayPixelsHigh(id)) {
             fail("录制目标屏幕已断开或尺寸变化，正在保存已有素材"); return
         }
-        do {
-            for (_, writer) in writers { try writer.checkHealth() }
-
-        } catch { fail(RecordingError.describe(error)); return }
-        let seconds = ProcessInfo.processInfo.systemUptime - startedUptime
-        let ready = !writers.isEmpty && writers.allSatisfy { $0.1.videoSamples > 0 && (!$0.1.includesAudio || $0.1.audioSamples > 0) }
-        let status = "正在写入本机 · 丢帧 \(writers.reduce(0) { $0 + $1.1.droppedVideo })"
-        DispatchQueue.main.async { [weak self] in self?.onUpdate?(status, ready, seconds) }
-        if seconds > 12 && writers.contains(where: { name, writer in
-            writer.videoSamples == 0 || (name == "desktop" && writer.includesAudio && writer.audioSamples == 0)
-        }) {
-            fail("12 秒内未收到所选机位的画面或所选屏幕的系统声音；请检查设备权限和所选设备后重试")
-            return
+        let now = ProcessInfo.processInfo.systemUptime
+        let seconds = now - startedUptime
+        if mode.includesCamera, videoInterruptedSince == nil {
+            let timeWithoutFrame = lastCameraVideoArrival.map {
+                CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), $0).seconds
+            } ?? seconds
+            if timeWithoutFrame > 8, now - (lastVideoRecoveryUptime ?? startedUptime) > 8 { interruptVideo() }
         }
-        if let camera, seconds > 12 && seconds - camera.lastCapturedVideoSeconds > 8 {
-            fail("摄像头超过 8 秒没有新画面，正在保留已有素材")
+        var ready = !writers.isEmpty
+        var droppedVideo = 0
+        var stalledWrites: [String] = []
+        for (name, writer) in writers {
+            let snapshot = writer.snapshot
+            let source = name == "camera" ? "摄像头机位" : "桌面机位"
+            if let error = snapshot.error {
+                fail(error, writeFailure: true)
+                return
+            }
+            ready = ready && snapshot.videoSamples > 0 && (!writer.includesAudio || snapshot.audioSamples > 0)
+            droppedVideo += snapshot.droppedVideo
+            let lastWrite = snapshot.diagnostics.writerLastSuccessfulWriteUptime
+            if now - max(startedUptime, lastWrite) > 3 {
+                let lastWriteText = lastWrite > 0 ? "最后写入在 \(Int(now - lastWrite)) 秒前" : "尚未写入"
+                stalledWrites.append("\(source)写盘停滞（\(lastWriteText)）")
+            }
+        }
+        let status = "正在写入本机 · 丢帧 \(droppedVideo)"
+        let stallMessage = stalledWrites.isEmpty ? nil : stalledWrites.joined(separator: " · ")
+        DispatchQueue.main.async { [weak self] in
+            self?.onWriteStatus?(droppedVideo, stallMessage)
+            self?.onUpdate?(status, ready, seconds)
+        }
+        if seconds > 12, let desktop, desktop.videoSamples == 0 || (desktop.includesAudio && desktop.audioSamples == 0) {
+            fail("12 秒内未收到所选机位的画面或所选屏幕的系统声音；请检查设备权限和所选设备后重试")
             return
         }
         if seconds > 12, let desktop, desktop.includesAudio, seconds - desktop.lastAudioSeconds > 8 {
@@ -577,9 +672,9 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             guard let free = try folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage else {
                 throw RecordingError("无法检查剩余磁盘空间")
             }
-            if free < 2_000_000_000 { fail("剩余空间不足 2 GB，已停止录制并保留素材") }
+            if free < 2_000_000_000 { fail("剩余空间不足 2 GB，已停止录制并保留素材", writeFailure: true) }
         } catch {
-            fail("无法检查输出磁盘：\(RecordingError.describe(error))")
+            fail("无法检查输出磁盘：\(RecordingError.describe(error))", writeFailure: true)
         }
     }
 
@@ -732,6 +827,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         if requestStop() {
             let boundary = requestedEnd ?? CMClockGetTime(CMClockGetHostTimeClock())
             let take = folder
+            DispatchQueue.main.async { [weak self] in self?.sessionHealth = .stopping }
             // An unstructured cleanup task may outlive the deadline. It retains this
             // engine and its Take lease until writers really stop, preventing recovery
             // from racing an encoder that is still touching the original files.
@@ -865,6 +961,54 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             guard engine.audioSessionInterruptions == 1, engine.accepting, engine.captureError == nil else {
                 throw RecordingError("Microphone interruption was not counted or stopped recording")
             }
+        }
+    }
+
+    @MainActor
+    static func checkSessionCoordinator() async throws {
+        let engine = CaptureEngine()
+        let since = ProcessInfo.processInfo.systemUptime
+        var messages: [String] = []
+        var failure: String?
+        engine.onStatusChange = { message, _ in messages.append(message) }
+        engine.onFailure = { failure = $0 }
+
+        func transition(_ action: @escaping () -> Void) async -> Bool {
+            await withCheckedContinuation { continuation in
+                engine.mediaQueue.async {
+                    action()
+                    let recording = engine.accepting && engine.captureError == nil
+                    DispatchQueue.main.async { continuation.resume(returning: recording) }
+                }
+            }
+        }
+
+        let interrupted = await transition {
+            engine.accepting = true
+            engine.interruptVideo(since: since)
+            engine.interruptVideo(since: since + 1)
+        }
+        guard interrupted, engine.sessionHealth == .videoInterrupted(since: since),
+              messages == ["摄像头中断，话筒仍在保存"], failure == nil else {
+            throw RecordingError("Video interruption did not preserve recording or the first interruption time")
+        }
+
+        let recovered = await transition {
+            engine.recoverCapture(video: true)
+            engine.expireVideoInterruption(since: since)
+        }
+        guard recovered, engine.sessionHealth == .healthy, messages.last == "摄像头已恢复", failure == nil else {
+            throw RecordingError("Video recovery was not published or a stale deadline stopped the session")
+        }
+
+        let expired = await transition {
+            engine.interruptVideo(since: since + 2)
+            engine.expireVideoInterruption(since: since)
+            engine.expireVideoInterruption(since: since + 2)
+        }
+        guard !expired, engine.sessionHealth == .stopping,
+              failure == "摄像头中断超过 30 秒，正在保存已录制内容" else {
+            throw RecordingError("Sustained video interruption did not stop the session")
         }
     }
 
