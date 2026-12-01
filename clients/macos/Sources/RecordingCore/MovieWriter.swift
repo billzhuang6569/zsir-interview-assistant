@@ -19,6 +19,12 @@ public struct RecordingError: LocalizedError {
     }
 }
 
+public struct FaultInjection {
+    public var sourceDelayMs: Double = 0
+    public var writerStallMs: Double = 0
+    public init() {}
+}
+
 /// Media methods belong to one track's serial owner queue; completion gates are thread safe.
 public final class MovieWriter {
     private let url: URL
@@ -54,21 +60,35 @@ public final class MovieWriter {
     }
 
     public private(set) var diagnostics = RecordingDiagnostics()
+    /// Synthetic diagnostics only. Neither delay changes media timing or readiness.
+    public var faultInjection = FaultInjection()
     private var pendingVideo: [CMSampleBuffer] = []
     private var pendingAudio: [CMSampleBuffer] = []
     private var nextFrame: Int64?
     private var heldGeneration: UInt64 = 0
     private var writtenGeneration: UInt64?
     private var lastRejectedIndex: Int64?
+    private var videoNotReadySince: Double?
+    private var audioNotReadySince: Double?
     private var finishing = false
     private var finishGate: RecordingCompletion?
     private let cleanupGate = RecordingCompletion()
 
     public func append(_ sample: CMSampleBuffer, isVideo: Bool) throws {
+        try append(sample, isVideo: isVideo, sourceLatenessMs: 0)
+    }
+
+    func append(_ sample: CMSampleBuffer, isVideo: Bool, sourceLatenessMs: Double) throws {
         guard !finishing, CMSampleBufferDataIsReady(sample) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sample)
         guard pts.isNumeric, CMTimeCompare(pts, epoch) >= 0 else { return }
         if isVideo {
+            let frameIntervalMs = 1000 / Double(RecordingTimeline.framesPerSecond)
+            let injectedDelay = faultInjection.sourceDelayMs
+            if injectedDelay > 0 || sourceLatenessMs > frameIntervalMs {
+                diagnostics.sourceStallEvents += 1
+                diagnostics.sourceStallMaxMs = max(diagnostics.sourceStallMaxMs, sourceLatenessMs, injectedDelay)
+            }
             diagnostics.capturedFrames += 1
             lastCapturedVideoSeconds = CMTimeSubtract(pts, epoch).seconds
             guard pendingVideo.count < 3 else {
@@ -93,6 +113,10 @@ public final class MovieWriter {
     /// A maximum of three overdue ticks is drained. Any larger stall fails visibly,
     /// rather than producing a successful file with missing CFR timestamps.
     public func advance(to time: CMTime, exclusive: Bool = false) throws {
+        if faultInjection.writerStallMs > 0 {
+            diagnostics.writerNotReadyEvents += 1
+            diagnostics.writerNotReadyMaxMs = max(diagnostics.writerNotReadyMaxMs, faultInjection.writerStallMs)
+        }
         try advance(relative: CMTimeSubtract(time, epoch), exclusive: exclusive)
     }
 
@@ -118,7 +142,7 @@ public final class MovieWriter {
             guard CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault, sampleBuffer: held, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &copy) == noErr, let copy else {
                 throw RecordingError("无法建立固定帧率时间戳")
             }
-            if let video, !video.isReadyForMoreMediaData {
+            if let video, !observeReadiness(of: video, isVideo: true) {
                 if lastRejectedIndex != index {
                     diagnostics.backpressureFrames += 1
                     droppedVideo += 1
@@ -127,9 +151,13 @@ public final class MovieWriter {
                 return // Retry this same frame index; the three-tick stall limit still applies.
             }
             diagnostics.scheduledFrames += 1
-            if writtenGeneration == heldGeneration { diagnostics.repeatedFrames += 1 }
+            let repeated = writtenGeneration == heldGeneration
+            if repeated { diagnostics.repeatedFrames += 1 }
             try encode(copy, isVideo: true, frameIndex: index)
             diagnostics.writtenFrames += 1
+            diagnostics.consecutiveRepeatedFrames = repeated ? diagnostics.consecutiveRepeatedFrames + 1 : 0
+            diagnostics.consecutiveRepeatedFramesMax = max(
+                diagnostics.consecutiveRepeatedFramesMax, diagnostics.consecutiveRepeatedFrames)
             writtenGeneration = heldGeneration
             index += 1
             nextFrame = index
@@ -202,6 +230,19 @@ public final class MovieWriter {
         self.epoch = epoch
     }
 
+    private func observeReadiness(of input: AVAssetWriterInput, isVideo: Bool) -> Bool {
+        let ready = input.isReadyForMoreMediaData
+        let previous = isVideo ? videoNotReadySince : audioNotReadySince
+        guard !ready || previous != nil else { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        let since = previous ?? now
+        diagnostics.writerNotReadyMaxMs = max(diagnostics.writerNotReadyMaxMs, (now - since) * 1000)
+        if !ready { diagnostics.writerNotReadyEvents += 1 }
+        if isVideo { videoNotReadySince = ready ? nil : since }
+        else { audioNotReadySince = ready ? nil : since }
+        return ready
+    }
+
     private func encode(_ sample: CMSampleBuffer, isVideo: Bool, frameIndex: Int64? = nil) throws {
         guard CMSampleBufferDataIsReady(sample) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sample)
@@ -214,7 +255,7 @@ public final class MovieWriter {
             throw writer?.error ?? RecordingError("编码器已停止写入")
         }
         guard let input = isVideo ? video : audio else { return }
-        guard input.isReadyForMoreMediaData else {
+        guard observeReadiness(of: input, isVideo: isVideo) else {
             if isVideo { droppedVideo += 1 } else { droppedAudio += 1 }
             throw RecordingError("编码器背压导致媒体时间轴中断")
         }
@@ -236,7 +277,9 @@ public final class MovieWriter {
         guard input.append(relative) else {
             throw writer.error ?? RecordingError("媒体写入失败，已保留现有文件")
         }
-        let appendSeconds = ProcessInfo.processInfo.systemUptime - appendStarted
+        let appendCompleted = ProcessInfo.processInfo.systemUptime
+        diagnostics.writerLastSuccessfulWriteUptime = appendCompleted
+        let appendSeconds = appendCompleted - appendStarted
         if isVideo {
             if videoSamples == 0 { firstVideoAppendSeconds = appendSeconds }
             videoSamples += 1

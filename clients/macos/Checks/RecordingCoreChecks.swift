@@ -255,6 +255,8 @@ final class RecordingCoreChecks {
             expectEqual(writer.videoSamples, 30)
             expectEqual(writer.firstVideoSeconds, 0)
             expectEqual(writer.diagnostics.repeatedFrames, 29)
+            expectEqual(writer.diagnostics.consecutiveRepeatedFrames, 29)
+            expectEqual(writer.diagnostics.consecutiveRepeatedFramesMax, 29)
             let asset = AVURLAsset(url: root.appendingPathComponent("\(source).mp4"))
             let video = try unwrap(try await asset.loadTracks(withMediaType: .video).first)
             let reader = try AVAssetReader(asset: asset)
@@ -324,6 +326,63 @@ final class RecordingCoreChecks {
         gate.observe { _ in calls += 1 }
         expectEqual(calls, 21)
         expectEqual(gate.complete(.success(())), false)
+    }
+
+    static func checkFaultInjection() async throws {
+        let checks = RecordingCoreChecks()
+        let root = try checks.temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cases: [(name: String, sourceDelayMs: Double, writerStallMs: Double)] = [
+            ("A (source stall only)", 250, 0),
+            ("B (writer stall only)", 0, 250),
+            ("C (combined)", 100, 100)
+        ]
+        let frameCount = 90
+        var failures = 0
+        for (name, sourceDelayMs, writerStallMs) in cases {
+            let writer = MovieWriter(url: root.appendingPathComponent("\(name).mp4"), epoch: .zero)
+            writer.faultInjection.sourceDelayMs = sourceDelayMs
+            writer.faultInjection.writerStallMs = writerStallMs
+            var problems: [String] = []
+            do {
+                for frame in 0..<frameCount {
+                    let time = CMTime(value: Int64(frame), timescale: 30)
+                    try writer.append(checks.videoSample(at: time), isVideo: true)
+                    try writer.advance(to: time)
+                    try writer.append(checks.audioSample(at: time), isVideo: false)
+                    // Keep the real encoder at normal cadence for every case.
+                    try await Task.sleep(nanoseconds: 33_333_333)
+                }
+            } catch {
+                problems.append(RecordingError.describe(error))
+            }
+            let end = CMTime(value: Int64(frameCount), timescale: 30)
+            do {
+                try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                    writer.finish(at: problems.isEmpty ? end : nil) { c.resume(with: $0) }
+                }
+            } catch {
+                problems.append("finish: \(RecordingError.describe(error))")
+            }
+            let diagnostics = writer.diagnostics
+            if writer.videoSamples != frameCount || writer.audioSamples != frameCount {
+                problems.append("expected \(frameCount) video frames and audio packets")
+            }
+            if (diagnostics.sourceStallEvents > 0) != (sourceDelayMs > 0) || diagnostics.sourceStallMaxMs != sourceDelayMs {
+                problems.append("unexpected source stall diagnostics")
+            }
+            if (diagnostics.writerNotReadyEvents > 0) != (writerStallMs > 0) || diagnostics.writerNotReadyMaxMs < writerStallMs {
+                problems.append("unexpected writer readiness diagnostics")
+            }
+            if diagnostics.writerLastSuccessfulWriteUptime <= 0 {
+                problems.append("missing successful write uptime")
+            }
+            if !problems.isEmpty { failures += 1 }
+            let status = problems.isEmpty ? "PASS" : "FAIL"
+            print("\(status): fault injection \(name), video=\(writer.videoSamples), audio=\(writer.audioSamples), sourceStallEvents=\(diagnostics.sourceStallEvents), sourceStallMaxMs=\(diagnostics.sourceStallMaxMs), writerNotReadyEvents=\(diagnostics.writerNotReadyEvents), writerNotReadyMaxMs=\(diagnostics.writerNotReadyMaxMs)")
+            for problem in problems { print("  \(problem)") }
+        }
+        guard failures == 0 else { throw RecordingError("\(failures) fault injection cases failed") }
     }
 
     func testBoundedCFRAdmissionAndFirstAvailability() async throws {
@@ -823,6 +882,10 @@ func unwrap<T>(_ value: T?) throws -> T {
             try await checks.testSyntheticVideoAndAudioProduceReadableMP4()
             return
         }
+        if CommandLine.arguments.contains("--fault-injection-only") {
+            try await RecordingCoreChecks.checkFaultInjection()
+            return
+        }
         try await checks.testDesktop5KPreservesPixels()
         try await checks.testEncoderPreparationBeforeEpoch()
         try await checks.testNonGridStopKeepsFinalFrame()
@@ -852,5 +915,6 @@ func unwrap<T>(_ value: T?) throws -> T {
         print("PASS: 4K desktop H.264/AAC encoding and full-resolution decode")
         try await checks.testSyntheticVideoAndAudioProduceReadableMP4()
         print("PASS: 12-second H.264/AAC fragmented MP4, clock mapping, tracks, duration and full video decode")
+        try await RecordingCoreChecks.checkFaultInjection()
     }
 }

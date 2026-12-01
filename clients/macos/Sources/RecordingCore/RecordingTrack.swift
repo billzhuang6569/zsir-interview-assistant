@@ -6,7 +6,8 @@ public final class RecordingTrack: @unchecked Sendable {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private let writer: MovieWriter
-    private var samples = BoundedRecordingQueue<(CMSampleBuffer, Bool)>(capacity: 67)
+    private typealias IngressSample = (sample: CMSampleBuffer, video: Bool, sourceLatenessMs: Double)
+    private var samples = BoundedRecordingQueue<IngressSample>(capacity: 67)
     private var videoDepth = 0
     private var audioDepth = 0
     private var ingressHighWater = 0
@@ -97,6 +98,10 @@ public final class RecordingTrack: @unchecked Sendable {
     }
 
     public func append(_ sample: CMSampleBuffer, isVideo: Bool) throws {
+        try append(sample, isVideo: isVideo, sourceLatenessMs: 0)
+    }
+
+    package func append(_ sample: CMSampleBuffer, isVideo: Bool, sourceLatenessMs: Double) throws {
         lock.lock()
         guard !closed else { lock.unlock(); return }
         if let error = state.error { lock.unlock(); throw RecordingError(error) }
@@ -109,7 +114,7 @@ public final class RecordingTrack: @unchecked Sendable {
             if schedule { queue.async { [self] in drain() } }
             throw RecordingError("分路媒体输入队列已满；已停止并保留素材")
         }
-        _ = samples.enqueue((sample, isVideo))
+        _ = samples.enqueue((sample, isVideo, sourceLatenessMs))
         if isVideo { videoDepth += 1 } else { audioDepth += 1 }
         ingressHighWater = max(ingressHighWater, samples.count)
         let schedule = !drainScheduled
@@ -159,7 +164,7 @@ public final class RecordingTrack: @unchecked Sendable {
 
     private func drain() {
         lock.lock()
-        var batch: [(CMSampleBuffer, Bool)] = []
+        var batch: [IngressSample] = []
         while let sample = samples.dequeue() { batch.append(sample) }
         videoDepth = 0; audioDepth = 0
         let rejected = rejectedVideo; rejectedVideo = 0
@@ -172,9 +177,9 @@ public final class RecordingTrack: @unchecked Sendable {
         writer.noteAudioIngressRejection(audioRejected)
         for _ in 0..<drops { writer.notePreviewDrop() }
         perform {
-            for (sample, video) in batch {
+            for (sample, video, sourceLatenessMs) in batch {
                 if let boundary, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), boundary) >= 0 { continue }
-                try writer.append(sample, isVideo: video)
+                try writer.append(sample, isVideo: video, sourceLatenessMs: sourceLatenessMs)
             }
         }
     }
