@@ -8,6 +8,6 @@ let package = Package(
     targets: [
         .target(name: "RecordingCore"),
         .executableTarget(name: "ZSirCapture", dependencies: ["RecordingCore"]),
-        .executableTarget(name: "CaptureChecks", dependencies: ["RecordingCore"], path: "Checks")
+        .executableTarget(name: "CaptureChecks", dependencies: ["RecordingCore", "ZSirCapture"], path: "Checks")
     ]
 )

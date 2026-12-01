@@ -765,6 +765,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 @main
 enum CaptureApp {
     @MainActor static func main() {
+        if CommandLine.arguments.contains("--check-audio-session-isolation") {
+            do { try CaptureEngine.checkAudioSessionIsolation(); exit(0) }
+            catch { print("FAIL: \(error)"); exit(1) }
+        }
         let app = NSApplication.shared
         if CommandLine.arguments.contains("--check-preview-recovery") {
             Task { do { try CaptureEngine.checkIdlePreviewDimensions(); try await CaptureModel.checkIdlePreviewFailureRecovery(); exit(0) } catch { print("FAIL preview recovery: \(error)"); exit(1) } }
