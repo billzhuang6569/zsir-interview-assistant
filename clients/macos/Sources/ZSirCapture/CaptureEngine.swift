@@ -23,7 +23,8 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var previewStartupRequested = false
     private var stopRequested = false
     private var requestedEnd: CMTime?
-    private var admissionOverflow = false
+    private var admissionOverflowEvents: UInt64 = 0
+    private var totalAdmissionOverflowEvents: UInt64 = 0
     private var rejectedCameraVideo: UInt64 = 0
     private var rejectedDesktopVideo: UInt64 = 0
     private var heartbeat = ProcessInfo.processInfo.systemUptime
@@ -34,9 +35,12 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         admissionLock.lock()
         guard admissionOpen else { admissionLock.unlock(); return }
         let limit = video ? 3 : 64
-        if admissions.filter({ $0.camera == camera && $0.video == video }).count >= limit {
-            admissionOverflow = true
+        let matching = admissions.indices.filter { admissions[$0].camera == camera && admissions[$0].video == video }
+        if matching.count >= limit, let oldest = matching.first {
+            admissionOverflowEvents += 1
             if video {
+                admissions.remove(at: oldest)
+                admissions.append((sample, camera, video, arrival))
                 if camera { rejectedCameraVideo += 1 } else { rejectedDesktopVideo += 1 }
             }
         } else { admissions.append((sample, camera, video, arrival)) }
@@ -49,16 +53,17 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private func drainAdmissions() {
         admissionLock.lock()
         let batch = admissions
-        let overflow = admissionOverflow
+        let overflowEvents = admissionOverflowEvents
         let cameraRejected = rejectedCameraVideo
         let desktopRejected = rejectedDesktopVideo
         rejectedCameraVideo = 0
         rejectedDesktopVideo = 0
         admissions.removeAll(keepingCapacity: true)
-        admissionOverflow = false
+        admissionOverflowEvents = 0
         drainScheduled = false
         heartbeat = ProcessInfo.processInfo.systemUptime
         admissionLock.unlock()
+        totalAdmissionOverflowEvents += overflowEvents
         camera?.noteIngressRejection(cameraRejected)
         desktop?.noteIngressRejection(desktopRejected)
         for (sample, isCamera, video, arrival) in batch {
@@ -81,7 +86,6 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 fail(RecordingError.describe(error))
             }
         }
-        if overflow { fail("采集队列超过容量，已停止并保留素材") }
     }
 
     private func startWatchdog() {
@@ -95,11 +99,11 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             guard let self else { return }
             self.admissionLock.lock()
             let now = ProcessInfo.processInfo.systemUptime
-            let stalled = now - self.heartbeat > 8 || tracks.contains { now - $0.snapshot.ownerProgressUptime > 8 }
+            let stalled = now - self.heartbeat > 30 || tracks.contains { now - $0.snapshot.ownerProgressUptime > 30 }
             self.admissionLock.unlock()
             if stalled {
                 watch.cancel()
-                DispatchQueue.main.async { [weak self] in self?.onFailure?("媒体处理超过 8 秒无响应，正在保留素材供恢复") }
+                DispatchQueue.main.async { [weak self] in self?.onFailure?("媒体处理超过 30 秒无响应，正在保留素材供恢复") }
             }
         }
         watchdog = watch
@@ -801,6 +805,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                         "audioSources": Dictionary(uniqueKeysWithValues: writers.map { ($0.0, $0.1.includesAudio ? ($0.0 == "camera" ? "microphone" : "system") : "none") }), "startup": startupDiagnostics,
                         "profile": profile.rawValue, "quality": quality.rawValue, "qualityVersion": 1, "systemAudio": systemAudio,
                         "durationSeconds": Date().timeIntervalSince(startedAt),
+                        "admissionOverflowEvents": totalAdmissionOverflowEvents,
                         "tracks": Dictionary(uniqueKeysWithValues: writers.map { ($0.0, self.metrics($0.1)) }),
                         "note": "封装完成不代表实机验收通过；需听检、检查首尾、Final Cut Pro 导入和长时同步。"
                     ]
