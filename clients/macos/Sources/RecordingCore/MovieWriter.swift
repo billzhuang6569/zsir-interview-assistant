@@ -62,12 +62,12 @@ public final class MovieWriter {
     public private(set) var diagnostics = RecordingDiagnostics()
     /// Synthetic diagnostics only. Neither delay changes media timing or readiness.
     public var faultInjection = FaultInjection()
+    private let videoFrameBudget = 90
     private var pendingVideo: [CMSampleBuffer] = []
     private var pendingAudio: [CMSampleBuffer] = []
     private var nextFrame: Int64?
     private var heldGeneration: UInt64 = 0
     private var writtenGeneration: UInt64?
-    private var lastRejectedIndex: Int64?
     private var videoNotReadySince: Double?
     private var audioNotReadySince: Double?
     private var finishing = false
@@ -91,12 +91,13 @@ public final class MovieWriter {
             }
             diagnostics.capturedFrames += 1
             lastCapturedVideoSeconds = CMTimeSubtract(pts, epoch).seconds
-            guard pendingVideo.count < 3 else {
-                diagnostics.backpressureFrames += 1
-                throw RecordingError("视频输入队列已满；已停止以避免不连续帧时间轴")
-            }
             pendingVideo.append(sample)
             pendingVideo.sort { CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0), CMSampleBufferGetPresentationTimeStamp($1)) < 0 }
+            if pendingVideo.count > videoFrameBudget {
+                pendingVideo.removeFirst()
+                diagnostics.backpressureFrames += 1
+                droppedVideo += 1
+            }
             diagnostics.queueDepth = pendingVideo.count
             diagnostics.queueHighWaterMark = max(diagnostics.queueHighWaterMark, pendingVideo.count)
             if nextFrame == nil {
@@ -110,8 +111,7 @@ public final class MovieWriter {
         }
     }
 
-    /// A maximum of three overdue ticks is drained. Any larger stall fails visibly,
-    /// rather than producing a successful file with missing CFR timestamps.
+    /// Drain only the most recent ticks when the scheduler falls behind.
     public func advance(to time: CMTime, exclusive: Bool = false) throws {
         if faultInjection.writerStallMs > 0 {
             diagnostics.writerNotReadyEvents += 1
@@ -125,15 +125,18 @@ public final class MovieWriter {
         let last = CMTimeConvertScale(relative, timescale: 30, method: .roundTowardNegativeInfinity).value
         let boundary = exclusive && CMTimeCompare(relative, CMTime(value: last, timescale: 30)) == 0 ? last - 1 : last
         guard boundary >= index else { return }
-        guard boundary - index < 3 else {
-            diagnostics.lateFrames += UInt64(boundary - index + 1)
-            throw RecordingError("视频调度延迟超过 3 帧；已保留素材供恢复")
+        let firstWithinBudget = boundary - Int64(videoFrameBudget - 1)
+        if index < firstWithinBudget {
+            diagnostics.lateFrames += UInt64(firstWithinBudget - index)
+            index = firstWithinBudget
+            nextFrame = index
         }
         while index <= boundary {
             let tick = CMTimeAdd(epoch, CMTime(value: index, timescale: 30))
             while let first = pendingVideo.first, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(first), tick) <= 0 {
                 lastVideo = pendingVideo.removeFirst()
                 heldGeneration += 1
+                diagnostics.consecutiveRepeatedFrames = 0
             }
             diagnostics.queueDepth = pendingVideo.count
             guard let held = lastVideo else { break }
@@ -142,23 +145,19 @@ public final class MovieWriter {
             guard CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault, sampleBuffer: held, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &copy) == noErr, let copy else {
                 throw RecordingError("无法建立固定帧率时间戳")
             }
-            if let video, !observeReadiness(of: video, isVideo: true) {
-                if lastRejectedIndex != index {
-                    diagnostics.backpressureFrames += 1
-                    droppedVideo += 1
-                    lastRejectedIndex = index
-                }
-                return // Retry this same frame index; the three-tick stall limit still applies.
-            }
             diagnostics.scheduledFrames += 1
-            let repeated = writtenGeneration == heldGeneration
-            if repeated { diagnostics.repeatedFrames += 1 }
+            let previousVideoSamples = videoSamples
             try encode(copy, isVideo: true, frameIndex: index)
-            diagnostics.writtenFrames += 1
-            diagnostics.consecutiveRepeatedFrames = repeated ? diagnostics.consecutiveRepeatedFrames + 1 : 0
-            diagnostics.consecutiveRepeatedFramesMax = max(
-                diagnostics.consecutiveRepeatedFramesMax, diagnostics.consecutiveRepeatedFrames)
-            writtenGeneration = heldGeneration
+            if videoSamples > previousVideoSamples {
+                diagnostics.writtenFrames += 1
+                if writtenGeneration == heldGeneration {
+                    diagnostics.repeatedFrames += 1
+                    diagnostics.consecutiveRepeatedFrames += 1
+                    diagnostics.consecutiveRepeatedFramesMax = max(
+                        diagnostics.consecutiveRepeatedFramesMax, diagnostics.consecutiveRepeatedFrames)
+                }
+                writtenGeneration = heldGeneration
+            }
             index += 1
             nextFrame = index
             let buffered = pendingAudio
@@ -256,8 +255,11 @@ public final class MovieWriter {
         }
         guard let input = isVideo ? video : audio else { return }
         guard observeReadiness(of: input, isVideo: isVideo) else {
-            if isVideo { droppedVideo += 1 } else { droppedAudio += 1 }
-            throw RecordingError("编码器背压导致媒体时间轴中断")
+            if isVideo {
+                droppedVideo += 1
+                diagnostics.backpressureFrames += 1
+            } else { droppedAudio += 1 }
+            return
         }
         // Keep both files on the same relative timeline instead of exposing host uptime.
         let relative: CMSampleBuffer

@@ -7,7 +7,7 @@ public final class RecordingTrack: @unchecked Sendable {
     private let lock = NSLock()
     private let writer: MovieWriter
     private typealias IngressSample = (sample: CMSampleBuffer, video: Bool, sourceLatenessMs: Double)
-    private var samples = BoundedRecordingQueue<IngressSample>(capacity: 67)
+    private var samples: [IngressSample] = []
     private var videoDepth = 0
     private var audioDepth = 0
     private var ingressHighWater = 0
@@ -105,16 +105,16 @@ public final class RecordingTrack: @unchecked Sendable {
         lock.lock()
         guard !closed else { lock.unlock(); return }
         if let error = state.error { lock.unlock(); throw RecordingError(error) }
-        if (isVideo ? videoDepth >= 3 : audioDepth >= 64) {
-            if isVideo { rejectedVideo += 1 } else { rejectedAudio += 1 }
-            state.error = "分路媒体输入队列已满；已停止并保留素材"
-            let schedule = !drainScheduled
-            drainScheduled = true
+        if isVideo, videoDepth >= 90, let oldestVideo = samples.firstIndex(where: { $0.video }) {
+            samples.remove(at: oldestVideo)
+            videoDepth -= 1
+            rejectedVideo += 1
+        } else if !isVideo, audioDepth >= 64 {
+            rejectedAudio += 1
             lock.unlock()
-            if schedule { queue.async { [self] in drain() } }
-            throw RecordingError("分路媒体输入队列已满；已停止并保留素材")
+            return
         }
-        _ = samples.enqueue((sample, isVideo, sourceLatenessMs))
+        samples.append((sample, isVideo, sourceLatenessMs))
         if isVideo { videoDepth += 1 } else { audioDepth += 1 }
         ingressHighWater = max(ingressHighWater, samples.count)
         let schedule = !drainScheduled
@@ -164,8 +164,8 @@ public final class RecordingTrack: @unchecked Sendable {
 
     private func drain() {
         lock.lock()
-        var batch: [IngressSample] = []
-        while let sample = samples.dequeue() { batch.append(sample) }
+        let batch = samples
+        samples.removeAll()
         videoDepth = 0; audioDepth = 0
         let rejected = rejectedVideo; rejectedVideo = 0
         let audioRejected = rejectedAudio; rejectedAudio = 0

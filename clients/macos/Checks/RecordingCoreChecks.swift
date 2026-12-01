@@ -72,12 +72,8 @@ final class RecordingCoreChecks {
             for frame in 0..<frames {
                 let time = CMTimeAdd(epoch, CMTime(value: Int64(frame), timescale: 30))
                 try writer.append(videoSample(at: time), isVideo: true)
-                for retry in 0..<2000 {
-                    try writer.advance(to: time)
-                    if writer.videoSamples > frame { break }
-                    if retry == 1999 { throw RecordingError("Synthetic writer remained backpressured") }
-                    try await Task.sleep(nanoseconds: 1_000_000)
-                }
+                try writer.advance(to: time)
+                try await Task.sleep(nanoseconds: 33_333_333)
             }
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                 writer.finish(at: CMTimeAdd(epoch, end)) { c.resume(with: $0) }
@@ -113,8 +109,8 @@ final class RecordingCoreChecks {
         let firstAudio = ProcessInfo.processInfo.systemUptime - start - firstVideo
         let elapsed = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), epoch).seconds
         print("COLD START: firstVideo=\(firstVideo)s firstAudio=\(firstAudio)s hostMinusSourceEpoch=\(elapsed)s preparation=\(writer.encoderPreparationSeconds)s videoAppend=\(writer.firstVideoAppendSeconds)s audioAppend=\(writer.firstAudioAppendSeconds)s")
-        do { try writer.advance(to: CMClockGetTime(CMClockGetHostTimeClock())); print("COLD START unexpectedly admitted wall clock") }
-        catch { print("REPRODUCED: \(error.localizedDescription)") }
+        try writer.advance(to: CMClockGetTime(CMClockGetHostTimeClock()))
+        print("COLD START: catch-up wrote \(writer.videoSamples) frames, skipped \(writer.diagnostics.lateFrames) late ticks")
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             writer.finish(at: CMTimeAdd(epoch, CMTime(value: 1, timescale: 30))) { c.resume(with: $0) }
         }
@@ -279,11 +275,10 @@ final class RecordingCoreChecks {
         let healthy = RecordingTrack(url: root.appendingPathComponent("healthy.mp4"), epoch: .zero, includesAudio: false)
         let release = DispatchSemaphore(value: 0)
         await blocked.blockOwnerForCheck(until: release)
-        for frame in 0..<3 { try blocked.append(videoSample(at: CMTime(value: Int64(frame), timescale: 30)), isVideo: true) }
-        do { try blocked.append(videoSample(at: CMTime(value: 3, timescale: 30)), isVideo: true); fatalError("Blocked track admitted a fourth video") }
-        catch {}
-        expectEqual(blocked.snapshot.ingressQueueDepth, 3)
-        expectEqual(blocked.snapshot.ingressQueueHighWaterMark, 3)
+        for frame in 0..<91 { try blocked.append(videoSample(at: CMTime(value: Int64(frame), timescale: 30)), isVideo: true) }
+        expectEqual(blocked.snapshot.ingressQueueDepth, 90)
+        expectEqual(blocked.snapshot.ingressQueueHighWaterMark, 90)
+        expectEqual(blocked.snapshot.error, nil)
         // The healthy owner must continue encoding while its sibling is blocked.
         for frame in 0..<30 {
             let time = CMTime(value: Int64(frame), timescale: 30)
@@ -297,13 +292,12 @@ final class RecordingCoreChecks {
             healthy.finish(at: CMTime(value: 1, timescale: 1)) { c.resume(with: $0) }
         }
         release.signal()
-        await withCheckedContinuation { c in
-            blocked.finish(at: CMTime(value: 1, timescale: 10)) { result in
-                if case .success = result { fatalError("Saturated track falsely reported success") }
-                blocked.whenClosed { c.resume() }
-            }
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            blocked.finish(at: CMTime(value: 5, timescale: 30)) { c.resume(with: $0) }
         }
         expectEqual(blocked.diagnostics.backpressureFrames, 1)
+        expectEqual(blocked.videoSamples, 4)
+        expectEqual(blocked.firstVideoSeconds, 1.0 / 30.0)
         expectEqual(healthy.videoSamples, 30)
         let asset = AVURLAsset(url: root.appendingPathComponent("healthy.mp4"))
         let tracks = try await asset.loadTracks(withMediaType: .video)
@@ -382,23 +376,55 @@ final class RecordingCoreChecks {
             print("\(status): fault injection \(name), video=\(writer.videoSamples), audio=\(writer.audioSamples), sourceStallEvents=\(diagnostics.sourceStallEvents), sourceStallMaxMs=\(diagnostics.sourceStallMaxMs), writerNotReadyEvents=\(diagnostics.writerNotReadyEvents), writerNotReadyMaxMs=\(diagnostics.writerNotReadyMaxMs)")
             for problem in problems { print("  \(problem)") }
         }
+
+        func checkPressure(_ name: String, end: CMTime, exercise: (MovieWriter) async throws -> Void,
+                           validate: (MovieWriter) -> Bool) async {
+            let writer = MovieWriter(url: root.appendingPathComponent("\(name).mp4"), epoch: .zero, includesAudio: false)
+            do {
+                try await exercise(writer)
+                try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                    writer.finish(at: end) { c.resume(with: $0) }
+                }
+                guard validate(writer) else { throw RecordingError("Unexpected queue or writer diagnostics") }
+                let diagnostics = writer.diagnostics
+                print("PASS: fault injection \(name), writtenFrames=\(diagnostics.writtenFrames), droppedVideo=\(writer.droppedVideo), backpressureFrames=\(diagnostics.backpressureFrames), lateFrames=\(diagnostics.lateFrames), writerNotReadyEvents=\(diagnostics.writerNotReadyEvents)")
+            } catch {
+                failures += 1
+                print("FAIL: fault injection \(name), \(RecordingError.describe(error))")
+            }
+        }
+
+        await checkPressure("D (source queue saturation)", end: CMTime(value: 150, timescale: 30)) { writer in
+            for frame in 0..<150 {
+                try writer.append(checks.videoSample(at: CMTime(value: Int64(frame), timescale: 30)), isVideo: true)
+            }
+            try writer.advance(to: CMTime(value: 149, timescale: 30))
+        } validate: { writer in
+            writer.droppedVideo > 0 && writer.diagnostics.backpressureFrames >= 60 &&
+                writer.diagnostics.queueHighWaterMark == 90 && writer.diagnostics.writtenFrames > 0
+        }
+        await checkPressure("E (advance debt)", end: CMTime(value: 121, timescale: 30)) { writer in
+            try writer.append(checks.videoSample(at: .zero), isVideo: true)
+            try writer.advance(to: CMTime(value: 120, timescale: 30))
+        } validate: { writer in
+            writer.diagnostics.writtenFrames > 0 && writer.diagnostics.lateFrames == 31 &&
+                writer.diagnostics.scheduledFrames == 90
+        }
+        await checkPressure("F (writer readiness baseline)", end: CMTime(value: 200, timescale: 30)) { writer in
+            for frame in 0..<200 {
+                let time = CMTime(value: Int64(frame), timescale: 30)
+                try writer.append(checks.videoSample(at: time), isVideo: true)
+                try writer.advance(to: time)
+                try await Task.sleep(nanoseconds: 33_333_333)
+            }
+        } validate: { writer in
+            writer.diagnostics.writerNotReadyEvents == 0 && writer.diagnostics.writtenFrames == 200
+        }
         guard failures == 0 else { throw RecordingError("\(failures) fault injection cases failed") }
     }
 
     func testBoundedCFRAdmissionAndFirstAvailability() async throws {
         let root = try temporaryFolder()
-        let saturated = MovieWriter(url: root.appendingPathComponent("saturated.mp4"), epoch: .zero, includesAudio: false)
-        for frame in 0..<3 { try saturated.append(videoSample(at: CMTime(value: Int64(frame), timescale: 30)), isVideo: true) }
-        do {
-            try saturated.append(videoSample(at: CMTime(value: 3, timescale: 30)), isVideo: true)
-            fatalError("Queue accepted a fourth source sample")
-        } catch {}
-        expectEqual(saturated.diagnostics.queueHighWaterMark, 3)
-        expectEqual(saturated.diagnostics.backpressureFrames, 1)
-        do { try saturated.advance(to: CMTime(value: 4, timescale: 30)); fatalError("Overdue scheduler silently skipped ticks") } catch {}
-        expectEqual(saturated.videoSamples, 0)
-        expectEqual(saturated.diagnostics.lateFrames, 5)
-
         let writer = MovieWriter(url: root.appendingPathComponent("availability.mp4"), epoch: .zero, includesAudio: false)
         try writer.append(videoSample(at: CMTime(value: 1, timescale: 100)), isVideo: true)
         try writer.advance(to: .zero)
@@ -406,8 +432,17 @@ final class RecordingCoreChecks {
         try writer.advance(to: CMTime(value: 1, timescale: 30))
         expectEqual(writer.videoSamples, 1)
         expectEqual(writer.firstVideoSeconds, 1.0 / 30.0)
+        try writer.advance(to: CMTime(value: 5, timescale: 30))
+        expectEqual(writer.videoSamples, 5)
+        expectEqual(writer.diagnostics.lateFrames, 0)
+        expectEqual(writer.diagnostics.consecutiveRepeatedFrames, 4)
+        let next = CMTime(value: 6, timescale: 30)
+        try writer.append(videoSample(at: next), isVideo: true)
+        try writer.advance(to: next)
+        expectEqual(writer.diagnostics.consecutiveRepeatedFrames, 0)
+        expectEqual(writer.diagnostics.consecutiveRepeatedFramesMax, 4)
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            writer.finish(at: CMTime(value: 2, timescale: 30)) { c.resume(with: $0) }
+            writer.finish(at: CMTime(value: 7, timescale: 30)) { c.resume(with: $0) }
         }
         // A repeated finish observes the same terminal result without touching AVAssetWriter.
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -894,11 +929,11 @@ func unwrap<T>(_ value: T?) throws -> T {
         try await checks.testDelayedCommonStartupEpoch()
         print("PASS: delayed two-source barrier shares zero epoch; PCM boundary trims interleaved/non-interleaved; startup audio evictions are separate; both static CFR files decode from zero")
         try await checks.testIndependentBoundedTracks()
-        print("PASS: blocked track has bounded ingress; sibling independently encodes 30 CFR frames; saturated track cannot report success")
+        print("PASS: blocked track evicts its oldest frame and saves; sibling independently encodes 30 CFR frames")
         checks.testConcurrentCompletion()
         print("PASS: concurrent deadline/completion resolves once, including late observers")
         try await checks.testBoundedCFRAdmissionAndFirstAvailability()
-        print("PASS: bounded source admission, late scheduler failure, first availability and repeated finish")
+        print("PASS: short scheduler catch-up, frame-hold reset, first availability and repeated finish")
         try await checks.testQualityAndSilentRecovery()
         print("PASS: quality rates, invalid sizes, three silent MP4 files and recovery preserve originals")
         try await checks.testKilledProcessRecoveryPreservesOriginal()
