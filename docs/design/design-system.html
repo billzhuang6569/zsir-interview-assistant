@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>庄Sir录制助手 · 前端设计稿</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --carbon:#121316; --panel:#1A1C21; --rack:#22252D; --raised:#282C35;
+  --edge:#33373F; --edge-hi:#454A54;
+  --tx:#ECEEF2; --tx-mid:#9CA2AD; --tx-lo:#646A76; --tx-dim:#4C525C;
+  --y:#FFC24B; --o:#FF7A2F; --r:#F5402C;
+  --rec:#FF3B30; --teal:#34D4C0; --amber:#FFB020; --orange:#FF7A2F; --blue:#2E8BFF;
+  --signal:linear-gradient(90deg,var(--y),var(--o) 52%,var(--r));
+  --disp:"Archivo","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+  --cjk:"PingFang SC","Microsoft YaHei","Source Han Sans SC",sans-serif;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  background:var(--carbon); color:var(--tx);
+  font-family:var(--disp); font-weight:500; line-height:1.55;
+  -webkit-font-smoothing:antialiased; letter-spacing:.01em;
+}
+.ic{width:1em;height:1em;flex:none;fill:none;stroke:currentColor;stroke-width:1.75;
+  stroke-linecap:round;stroke-linejoin:round;display:inline-block;vertical-align:-0.14em}
+.wrap{max-width:1140px;margin:0 auto;padding:0 32px}
+
+/* section header: signal tick, not an eyebrow */
+.sec{padding:66px 0;border-top:1px solid var(--edge)}
+.sec:first-of-type{border-top:none}
+.sec-mark{width:46px;height:5px;border-radius:3px;background:var(--signal);margin-bottom:20px}
+h2.title{font-family:var(--cjk);font-weight:800;font-size:30px;letter-spacing:-.01em;line-height:1.15}
+.title .en{font-family:var(--disp);font-weight:700;color:var(--tx-lo);font-size:15px;
+  letter-spacing:.06em;margin-left:12px}
+.lede{color:var(--tx-mid);max-width:680px;font-size:15px;margin-top:14px}
+.lede b{color:var(--tx);font-weight:700}
+h3.row{font-family:var(--cjk);font-weight:750;font-size:16px;margin:40px 0 16px;
+  display:flex;align-items:center;gap:11px}
+h3.row .tk{width:18px;height:3px;border-radius:2px;background:var(--o)}
+
+/* ============ HERO ============ */
+.hero{position:relative;overflow:hidden;padding:0 0 60px}
+.hero::before{content:"";position:absolute;left:0;right:0;top:0;height:4px;background:var(--signal)}
+.hero-grid{display:grid;grid-template-columns:1fr;gap:40px;padding-top:60px}
+.hero-id{display:flex;align-items:center;gap:22px}
+.hero-id img{width:78px;height:78px;border-radius:18px;
+  box-shadow:0 18px 40px -16px rgba(245,64,44,.4),0 2px 6px rgba(0,0,0,.5)}
+.hero-id h1{font-family:var(--cjk);font-weight:900;font-size:34px;letter-spacing:-.02em;line-height:1.05}
+.hero-id .role{font-family:var(--disp);color:var(--tx-mid);font-size:14.5px;font-weight:600;margin-top:7px}
+.hero-id .role b{color:var(--o);font-weight:700}
+
+/* the characteristic object: field-recorder console readout */
+.console{background:linear-gradient(180deg,#191B20,#141519);
+  border:1px solid var(--edge);border-radius:16px;padding:22px 24px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.04),0 20px 50px -24px rgba(0,0,0,.8)}
+.console-top{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.rec-tag{display:inline-flex;align-items:center;gap:9px;font-family:var(--mono);font-weight:700;
+  font-size:13px;letter-spacing:.14em;color:var(--rec);
+  border:1px solid rgba(255,59,48,.35);background:rgba(255,59,48,.08);padding:7px 13px;border-radius:7px}
+.rec-tag .bulb{width:10px;height:10px;border-radius:50%;background:var(--rec);
+  box-shadow:0 0 10px var(--rec)}
+.tc{font-family:var(--mono);font-weight:600;font-size:34px;letter-spacing:.02em;line-height:1}
+.tc .f{color:var(--tx-lo);font-size:20px}
+.console-meta{margin-left:auto;text-align:right;font-family:var(--mono);font-size:11.5px;
+  color:var(--tx-lo);line-height:1.7}
+.console-meta b{color:var(--tx-mid);font-weight:600}
+.tracks{margin-top:20px;display:grid;gap:11px}
+.track{display:grid;grid-template-columns:96px 1fr auto;align-items:center;gap:14px}
+.track .lab{font-family:var(--disp);font-size:12.5px;font-weight:600;color:var(--tx-mid);
+  display:flex;align-items:center;gap:7px}
+.track .lab .ic{font-size:14px;color:var(--tx-lo)}
+.track .val{font-family:var(--mono);font-size:11px;color:var(--tx-lo);min-width:58px;text-align:right}
+.wv{width:100%;height:34px;display:block}
+.hero-foot{display:flex;gap:10px;flex-wrap:wrap;margin-top:30px}
+.pill{font-family:var(--disp);font-weight:600;font-size:12.5px;color:var(--tx-mid);
+  border:1px solid var(--edge);border-radius:7px;padding:7px 13px;display:inline-flex;align-items:center;gap:7px}
+.pill .ic{font-size:14px;color:var(--tx-lo)}
+.pill.sig{border-color:rgba(255,122,47,.4);color:var(--o)}
+.pill.sig .ic{color:var(--o)}
+
+/* ============ PRINCIPLES ============ */
+.pri-list{display:grid;grid-template-columns:repeat(2,1fr);gap:0;border:1px solid var(--edge);border-radius:12px;overflow:hidden}
+.pri{padding:26px 26px;border-right:1px solid var(--edge);border-bottom:1px solid var(--edge);position:relative}
+.pri:nth-child(2n){border-right:none}
+.pri:nth-child(3),.pri:nth-child(4){border-bottom:none}
+.pri .ph{display:flex;align-items:center;gap:12px}
+.pri .pico{width:38px;height:38px;border-radius:9px;background:var(--raised);border:1px solid var(--edge);
+  display:grid;place-items:center;font-size:19px;color:var(--o);flex:none}
+.pri h4{font-family:var(--cjk);font-weight:750;font-size:16.5px}
+.pri .rank{margin-left:auto;font-family:var(--mono);font-size:10.5px;font-weight:600;color:var(--teal);
+  border:1px solid rgba(52,212,192,.3);background:rgba(52,212,192,.08);padding:3px 8px;border-radius:5px}
+.pri p{color:var(--tx-mid);font-size:13.5px;margin-top:13px}
+
+/* ============ COLOR ============ */
+.scale{display:flex;border:1px solid var(--edge);border-radius:11px;overflow:hidden}
+.scale .st{flex:1;padding:16px 15px 15px;border-right:1px solid var(--edge)}
+.scale .st:last-child{border-right:none}
+.scale .sw{height:40px;border-radius:7px;border:1px solid rgba(255,255,255,.06);margin-bottom:12px}
+.scale .nm{font-family:var(--disp);font-weight:700;font-size:12.5px}
+.scale .hx{font-family:var(--mono);font-size:10.5px;color:var(--tx-lo);margin-top:3px}
+.scale .use{font-size:11px;color:var(--tx-mid);margin-top:8px}
+
+.sig-demo{display:flex;align-items:center;gap:18px;margin-top:22px;
+  border:1px solid var(--edge);border-radius:11px;padding:18px 20px}
+.sig-demo .bar{flex:1;height:16px;border-radius:8px;background:var(--signal)}
+.sig-demo .txt{font-size:12.5px;color:var(--tx-mid);max-width:360px}
+.sig-demo .txt b{color:var(--tx)}
+
+.health{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:8px}
+.hcard{border:1px solid var(--edge);border-radius:11px;padding:17px;background:var(--panel)}
+.hcard .top{display:flex;align-items:center;gap:9px}
+.hcard .led{width:12px;height:12px;border-radius:50%;flex:none}
+.hcard .hn{font-family:var(--cjk);font-weight:700;font-size:14px}
+.hcard .hx{font-family:var(--mono);font-size:10.5px;color:var(--tx-lo);margin-top:10px}
+.hcard p{font-size:12px;color:var(--tx-mid);margin-top:8px}
+
+/* ============ TYPE / TOKENS ============ */
+.split{display:grid;grid-template-columns:1.25fr 1fr;gap:20px}
+.flat{border:1px solid var(--edge);border-radius:12px;padding:24px;background:var(--panel)}
+.trow{display:flex;align-items:baseline;gap:18px;padding:13px 0;border-bottom:1px solid var(--edge)}
+.trow:last-child{border-bottom:none}
+.trow .sp{font-family:var(--mono);font-size:10.5px;color:var(--tx-lo);min-width:112px;flex:none}
+.tok{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--edge);font-size:13px}
+.tok:last-child{border-bottom:none}
+.tok .k{color:var(--tx-mid)} .tok .v{font-family:var(--mono);font-size:11.5px;color:var(--tx)}
+
+/* ============ COMPONENTS ============ */
+.comp{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}
+.cbox{border:1px solid var(--edge);border-radius:12px;padding:22px;background:var(--panel)}
+.cbox .cl{font-family:var(--disp);font-weight:700;font-size:12px;color:var(--tx-lo);
+  letter-spacing:.04em;margin-bottom:18px;display:flex;align-items:center;gap:8px}
+.cbox .cl .tk{width:14px;height:3px;border-radius:2px;background:var(--o)}
+.cbox .show{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+
+.btn{font-family:var(--cjk);font-weight:700;border:none;border-radius:10px;padding:12px 20px;
+  font-size:14.5px;display:inline-flex;align-items:center;gap:9px;cursor:default;letter-spacing:.01em}
+.btn .ic{font-size:16px}
+.btn-rec{background:linear-gradient(180deg,var(--o),var(--r));color:#fff;
+  box-shadow:0 8px 20px -8px rgba(245,64,44,.55)}
+.btn-stop{background:var(--raised);color:var(--tx);border:1px solid var(--edge-hi)}
+.btn-stop .sq{width:12px;height:12px;border-radius:3px;background:var(--rec)}
+.btn-ghost{background:var(--raised);color:var(--tx);border:1px solid var(--edge)}
+.btn-ico{padding:11px;background:var(--raised);border:1px solid var(--edge);border-radius:10px;color:var(--tx-mid)}
+.btn-ico .ic{font-size:18px}
+.recdot{width:15px;height:15px;border-radius:50%;background:#fff;position:relative}
+.recdot::after{content:"";position:absolute;inset:4px;border-radius:50%;background:var(--r)}
+
+.seg{display:inline-flex;background:var(--rack);border:1px solid var(--edge);border-radius:10px;padding:4px;gap:3px}
+.seg b{font-family:var(--cjk);font-weight:650;font-size:13.5px;color:var(--tx-mid);padding:8px 18px;border-radius:7px}
+.seg b.on{background:var(--panel);color:var(--tx);box-shadow:inset 0 0 0 1px var(--edge-hi);position:relative}
+.seg b.on::after{content:"";position:absolute;left:14px;right:14px;bottom:4px;height:2.5px;border-radius:2px;background:var(--signal)}
+
+.chip{display:inline-flex;align-items:center;gap:8px;font-family:var(--cjk);font-weight:650;font-size:13px;
+  padding:7px 14px;border-radius:8px;border:1px solid var(--edge);background:var(--rack)}
+.chip .led{width:9px;height:9px;border-radius:50%}
+.blink{animation:blink 1.5s ease-in-out infinite}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.3}}
+
+.meter{display:flex;gap:2.5px;align-items:flex-end;height:26px}
+.meter i{width:3.5px;border-radius:1.5px;background:var(--teal)}
+.meter.am i{background:var(--amber)} .meter.off i{background:var(--edge-hi)}
+
+/* ============ SCREENS ============ */
+.screens-lede{color:var(--tx-mid);font-size:15px;max-width:720px;margin-top:14px}
+.screens-lede b{color:var(--tx);font-weight:700}
+.gal{display:grid;grid-template-columns:repeat(2,1fr);gap:28px;margin-top:38px}
+.shot .cap{margin-bottom:14px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.shot .cap .n{font-family:var(--mono);font-size:12px;color:var(--o);font-weight:600}
+.shot .cap .t{font-family:var(--cjk);font-weight:750;font-size:15px}
+.shot .cap .core{font-family:var(--mono);font-size:10px;color:var(--rec);border:1px solid rgba(255,59,48,.4);
+  padding:1px 6px;border-radius:4px;font-weight:600}
+.shot .cap .d{font-size:12.5px;color:var(--tx-mid);flex-basis:100%}
+.stage{background:
+    radial-gradient(120% 90% at 50% 0%,rgba(255,255,255,.025),transparent 60%),
+    repeating-linear-gradient(90deg,rgba(255,255,255,.015) 0 1px,transparent 1px 44px),
+    var(--carbon);
+  border:1px solid var(--edge);border-radius:14px;padding:28px;display:flex;justify-content:center}
+
+/* app window */
+.win{width:330px;background:var(--panel);border:1px solid var(--edge-hi);border-radius:16px;
+  overflow:hidden;box-shadow:0 30px 70px -26px rgba(0,0,0,.85),0 2px 10px rgba(0,0,0,.5)}
+.wh{display:flex;align-items:center;gap:10px;padding:14px 15px 11px}
+.wh img{width:24px;height:24px;border-radius:7px}
+.wh .wt{font-family:var(--cjk);font-weight:750;font-size:14px}
+.wh .x{margin-left:auto;color:var(--tx-lo);font-size:16px;display:grid;place-items:center;width:22px;height:22px}
+.wb{padding:3px 16px 16px}
+.wstat{display:flex;align-items:center;justify-content:space-between;margin:6px 0 3px}
+.wstat .s{display:flex;align-items:center;gap:9px;font-family:var(--cjk);font-weight:750;font-size:17px}
+.wstat .s .led{width:11px;height:11px;border-radius:50%}
+.wstat .rt{font-size:12px;color:var(--tx-lo);font-weight:600}
+.wsub{font-size:12px;color:var(--tx-lo);margin-bottom:14px}
+.wtc{font-family:var(--mono);font-weight:600;font-size:29px;letter-spacing:.02em;margin:2px 0 13px}
+.wtc .f{color:var(--tx-lo);font-size:16px}
+
+.wseg{display:flex;background:var(--rack);border:1px solid var(--edge);border-radius:10px;padding:4px;gap:3px;margin-bottom:15px}
+.wseg b{flex:1;text-align:center;font-family:var(--cjk);font-weight:650;font-size:13.5px;color:var(--tx-mid);padding:8px 0;border-radius:7px}
+.wseg b.on{background:var(--panel);color:var(--tx);box-shadow:inset 0 0 0 1px var(--edge-hi);position:relative}
+.wseg b.on::after{content:"";position:absolute;left:30%;right:30%;bottom:4px;height:2.5px;border-radius:2px;background:var(--signal)}
+
+.prevbar{display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:var(--tx-mid);margin-bottom:11px}
+.prevbar .l{display:flex;align-items:center;gap:7px}
+.prevbar .l .ic{font-size:15px;color:var(--tx-lo)}
+
+.srcs{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.srcs.one{grid-template-columns:1fr}
+.src{background:var(--rack);border:1px solid var(--edge);border-radius:11px;overflow:hidden}
+.src .sh{display:flex;align-items:center;gap:7px;padding:9px 11px;font-family:var(--cjk);font-weight:650;font-size:12.5px;color:var(--tx-mid)}
+.src .sh .ic{font-size:14px;color:var(--tx-lo)}
+.src .sh .led{margin-left:auto;width:8px;height:8px;border-radius:50%}
+.src .scr{height:100px;display:grid;place-items:center;color:var(--tx-dim);position:relative;
+  background:repeating-linear-gradient(45deg,rgba(255,255,255,.015) 0 8px,transparent 8px 16px),#15171C}
+.src .scr .ic{font-size:26px;opacity:.5}
+.src .scr.live{background:linear-gradient(155deg,#223040,#161d28)}
+.src .scr .ph{font-size:11.5px;color:var(--tx-lo)}
+.src .ft{display:flex;align-items:center;gap:9px;padding:8px 11px;border-top:1px solid var(--edge);background:rgba(0,0,0,.18)}
+.src .ft .mt{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--tx-lo);display:flex;align-items:center;gap:4px}
+.src .ft .mt .ic{font-size:12px}
+
+.bfull{width:100%;justify-content:center;padding:14px;font-size:15.5px;border-radius:11px}
+.arow{display:flex;gap:9px;margin-top:14px}
+.arow .bfull{flex:1}
+
+.wban{display:flex;gap:10px;align-items:flex-start;padding:11px 12px;border-radius:9px;font-size:12.5px;margin-bottom:13px;line-height:1.5}
+.wban .ic{font-size:16px;flex:none;margin-top:1px}
+.wban.warn{background:rgba(255,176,32,.1);border:1px solid rgba(255,176,32,.3);color:#F5D79A}
+.wban.warn .ic{color:var(--amber)}
+.wban.err{background:rgba(255,59,48,.1);border:1px solid rgba(255,59,48,.32);color:#F6B4AF}
+.wban.err .ic{color:var(--rec)}
+.wban.info{background:rgba(46,139,255,.09);border:1px solid rgba(46,139,255,.28);color:#AFCDF6}
+.wban.info .ic{color:var(--blue)}
+.wban b{color:var(--tx)} .wban .tm{font-family:var(--mono);font-size:10.5px;color:var(--tx-lo)}
+
+.tri{display:flex;gap:8px;margin:13px 0}
+.tri .c{flex:1;background:var(--rack);border:1px solid var(--edge);border-radius:9px;padding:9px 10px}
+.tri .th{font-family:var(--mono);font-size:9.5px;letter-spacing:.08em;color:var(--tx-lo);font-weight:600}
+.tri .tv{font-family:var(--cjk);font-size:12.5px;font-weight:700;margin-top:5px;display:flex;align-items:center;gap:6px}
+.tri .tv .led{width:7px;height:7px;border-radius:50%}
+.tri .tv .num{font-family:var(--mono)}
+
+.tl{margin:13px 0 2px}
+.tl .lab{display:flex;justify-content:space-between;font-size:11px;color:var(--tx-lo);margin-bottom:6px}
+.tl .lab .g{font-family:var(--mono);color:var(--orange)}
+.tl .track{height:11px;border-radius:6px;overflow:hidden;display:flex;gap:2px;background:#15171C;border:1px solid var(--edge)}
+.tl .track i{height:100%}
+.tl .leg{display:flex;gap:16px;margin-top:9px;font-size:11px;color:var(--tx-mid)}
+.tl .leg span{display:flex;align-items:center;gap:6px}
+.tl .leg .k{width:9px;height:9px;border-radius:2px}
+
+/* collapsed */
+.coll{display:flex;gap:44px;justify-content:center;width:100%;padding:12px 0}
+.cdemo{display:flex;flex-direction:column;align-items:center;gap:16px}
+.dot{width:60px;height:60px;border-radius:50%;display:grid;place-items:center;position:relative;
+  background:radial-gradient(circle at 36% 30%,#30333B,#17191E);border:1px solid var(--edge-hi);
+  box-shadow:0 14px 34px -14px rgba(0,0,0,.8)}
+.dot .core{width:17px;height:17px;border-radius:50%;background:var(--rec)}
+.dot .ring{position:absolute;inset:-5px;border-radius:50%;border:2px solid var(--rec);opacity:.35;animation:ring 2.2s ease-out infinite}
+@keyframes ring{0%{transform:scale(.82);opacity:.45}100%{transform:scale(1.28);opacity:0}}
+.dot.am .core{background:var(--amber)} .dot.am .ring{border-color:var(--amber)}
+.dot.te .core{background:var(--teal)} .dot.te .ring{border-color:var(--teal)}
+.cdemo .lb{text-align:center;font-family:var(--cjk);font-size:12px;color:var(--tx-mid)}
+.cdemo .lb .tc2{font-family:var(--mono);font-size:11px;color:var(--tx-lo);display:block;margin-top:3px}
+
+/* export */
+.erow{display:flex;justify-content:space-between;align-items:center;font-size:12.5px;margin:9px 0 5px}
+.erow .ok{color:var(--teal);display:inline-flex;align-items:center;gap:5px;font-family:var(--cjk);font-weight:600}
+.erow .ok .ic{font-size:14px}
+.prog{height:6px;border-radius:4px;background:var(--rack);border:1px solid var(--edge);overflow:hidden}
+.prog i{display:block;height:100%;background:var(--signal)}
+.flist{margin-top:12px}
+.frow{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--edge);font-size:12.5px}
+.frow:last-child{border-bottom:none}
+.frow .ic{font-size:15px;color:var(--tx-lo)}
+.frow .fn{font-family:var(--mono);font-size:11.5px}
+.frow .fx{margin-left:auto;font-family:var(--mono);font-size:10.5px;color:var(--tx-lo)}
+.frow .fo{color:var(--teal)}
+
+/* behavior notes */
+.notes{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--edge);
+  border:1px solid var(--edge);border-radius:12px;overflow:hidden}
+.note{background:var(--panel);padding:22px}
+.note h4{font-family:var(--cjk);font-weight:750;font-size:14.5px;display:flex;align-items:center;gap:9px;margin-bottom:13px}
+.note h4 .ic{font-size:17px;color:var(--o)}
+.note li{list-style:none;font-size:12.5px;color:var(--tx-mid);padding:5px 0 5px 16px;position:relative}
+.note li::before{content:"";position:absolute;left:0;top:11px;width:5px;height:5px;border-radius:50%;background:var(--edge-hi)}
+
+footer{padding:46px 0 80px;color:var(--tx-lo);font-size:12.5px;border-top:1px solid var(--edge)}
+footer code{font-family:var(--mono);color:var(--tx-mid)}
+
+@media(max-width:900px){
+  .split,.comp{grid-template-columns:1fr}
+  .pri-list{grid-template-columns:1fr}
+  .pri{border-right:none}
+  .pri:nth-child(3){border-bottom:1px solid var(--edge)}
+  .health{grid-template-columns:repeat(2,1fr)}
+  .gal{grid-template-columns:1fr}
+  .notes{grid-template-columns:1fr}
+  .scale{flex-wrap:wrap}.scale .st{min-width:33%}
+  .coll{gap:24px}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+:focus-visible{outline:2px solid var(--o);outline-offset:2px;border-radius:4px}
+</style>
+</head>
+<body>
+
+<!-- icon sprite -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+<symbol id="i-video" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+<symbol id="i-sliders" viewBox="0 0 24 24"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+<symbol id="i-chevd" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-chevr" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+<symbol id="i-headph" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5a9 9 0 0 1 18 0v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+<symbol id="i-hdd" viewBox="0 0 24 24"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></symbol>
+<symbol id="i-buoy" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><line x1="4.93" x2="9.17" y1="4.93" y2="9.17"/><line x1="14.83" x2="19.07" y1="14.83" y2="19.07"/><line x1="14.83" x2="19.07" y1="9.17" y2="4.93"/><line x1="4.93" x2="9.17" y1="19.07" y2="14.83"/></symbol>
+<symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+<symbol id="i-keyboard" viewBox="0 0 24 24"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h.001M12 12h.001M16 12h.001M7 16h10"/></symbol>
+<symbol id="i-type" viewBox="0 0 24 24"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/></symbol>
+<symbol id="i-layers" viewBox="0 0 24 24"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></symbol>
+<symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></symbol>
+<symbol id="i-msg" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></symbol>
+<symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-signal" viewBox="0 0 24 24"><path d="M2 20h.01M7 20v-4M12 20v-8M17 20V8M22 4v16"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v5h5"/></symbol>
+</svg>
+
+<!-- ============ HERO ============ -->
+<header class="hero">
+<div class="wrap hero-grid">
+  <div class="hero-id">
+    <img src="rec-icon-zsir.png" alt="庄Sir采访录制助手 应用图标">
+    <div>
+      <h1>庄Sir采访录制助手</h1>
+      <div class="role">前端设计稿 — 把<b>可靠性架构 v2</b>翻译成界面语言</div>
+    </div>
+  </div>
+
+  <div class="console" aria-label="录制控制台示意">
+    <div class="console-top">
+      <span class="rec-tag"><span class="bulb"></span>REC</span>
+      <span class="tc">00:42:17<span class="f">.08</span></span>
+      <div class="console-meta">双路 · 1920×1080 · 30fps<br><b>camera.mp4</b> + <b>desktop.mp4</b></div>
+    </div>
+    <div class="tracks">
+      <div class="track">
+        <span class="lab"><svg class="ic"><use href="#i-mic"/></svg>话筒</span>
+        <svg class="wv" id="wv1" viewBox="0 0 600 34" preserveAspectRatio="none"></svg>
+        <span class="val">−12 dB</span>
+      </div>
+      <div class="track">
+        <span class="lab"><svg class="ic"><use href="#i-monitor"/></svg>系统声</span>
+        <svg class="wv" id="wv2" viewBox="0 0 600 34" preserveAspectRatio="none"></svg>
+        <span class="val">−18 dB</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="hero-foot">
+    <span class="pill sig"><svg class="ic"><use href="#i-mic"/></svg>音频第一优先</span>
+    <span class="pill"><svg class="ic"><use href="#i-layers"/></svg>单源隔离</span>
+    <span class="pill"><svg class="ic"><use href="#i-hdd"/></svg>采集 / 写盘 / 导出三态</span>
+    <span class="pill"><svg class="ic"><use href="#i-eye"/></svg>绝不谎报进度</span>
+    <span class="pill"><svg class="ic"><use href="#i-signal"/></svg>macOS / Windows 统一</span>
+  </div>
+</div>
+</header>
+
+<!-- ============ PRINCIPLES ============ -->
+<section class="sec"><div class="wrap">
+  <div class="sec-mark"></div>
+  <h2 class="title">设计原则<span class="en">Principles</span></h2>
+  <p class="lede">每个界面决定都服务于一件事——<b>不丢采访</b>。这四条直接来自架构的优先级阶梯与单源隔离，不是风格偏好。</p>
+  <div class="pri-list">
+    <div class="pri">
+      <div class="ph"><span class="pico"><svg class="ic"><use href="#i-mic"/></svg></span><h4>声音永远在场</h4><span class="rank">优先级 1</span></div>
+      <p>人声是采访唯一不可替代的资产。每一路音频都有常驻电平条；画面可以降级、可以有缺口，但「还在录音」必须一眼可见。</p>
+    </div>
+    <div class="pri">
+      <div class="ph"><span class="pico"><svg class="ic"><use href="#i-layers"/></svg></span><h4>每路独立说话</h4></div>
+      <p>摄像头、桌面、话筒、系统声各自一个健康点。一路出事，只在那张卡片上报警——绝不把整窗染红，更不停掉别路。</p>
+    </div>
+    <div class="pri">
+      <div class="ph"><span class="pico"><svg class="ic"><use href="#i-hdd"/></svg></span><h4>诚实的进度</h4></div>
+      <p>把「正在采集 / 正在写盘 / 正在导出」拆成三个真实状态。写盘停了就显示停了，绝不用一个笼统的「录制中」掩盖磁盘卡死。</p>
+    </div>
+    <div class="pri">
+      <div class="ph"><span class="pico"><svg class="ic"><use href="#i-eye"/></svg></span><h4>让开采访</h4></div>
+      <p>15 秒无操作收成屏幕边缘小圈，颜色即健康：青为正常、琥珀为降级、红为有缺口。不打扰谈话，又随时可瞥一眼。</p>
+    </div>
+  </div>
+</div></section>
+
+<!-- ============ COLOR ============ -->
+<section class="sec"><div class="wrap">
+  <div class="sec-mark"></div>
+  <h2 class="title">色彩系统<span class="en">Color</span></h2>
+  <p class="lede">品牌色取自原图标的胶片信号色条；语义色是本设计的核心——四级来源健康加三态管线，全部在暖炭灰底上清晰可辨。</p>
+
+  <h3 class="row"><span class="tk"></span>墨色层级</h3>
+  <div class="scale">
+    <div class="st"><div class="sw" style="background:#121316"></div><div class="nm">Carbon</div><div class="hx">#121316</div><div class="use">页面底</div></div>
+    <div class="st"><div class="sw" style="background:#1A1C21"></div><div class="nm">Panel</div><div class="hx">#1A1C21</div><div class="use">窗口面</div></div>
+    <div class="st"><div class="sw" style="background:#22252D"></div><div class="nm">Rack</div><div class="hx">#22252D</div><div class="use">控件 / 卡片</div></div>
+    <div class="st"><div class="sw" style="background:#282C35"></div><div class="nm">Raised</div><div class="hx">#282C35</div><div class="use">抬起 / 按钮</div></div>
+    <div class="st"><div class="sw" style="background:#ECEEF2"></div><div class="nm">Readout</div><div class="hx">#ECEEF2</div><div class="use">主文本</div></div>
+    <div class="st"><div class="sw" style="background:#9CA2AD"></div><div class="nm">Muted</div><div class="hx">#9CA2AD</div><div class="use">次文本</div></div>
+  </div>
+
+  <div class="sig-demo">
+    <div class="bar"></div>
+    <div class="txt"><b>信号色条</b>是全站唯一的记忆点，取自原图标：Yellow #FFC24B → Orange #FF7A2F → Red #F5402C。只用于品牌标识、分区刻度与激活态下划线，不做大面积填充。</div>
+  </div>
+
+  <h3 class="row"><span class="tk"></span>来源健康 · 四级</h3>
+  <div class="health">
+    <div class="hcard"><div class="top"><span class="led" style="background:var(--teal)"></span><span class="hn">健康 · 正常写入</span></div><div class="hx">#34D4C0 Teal</div><p>采集到位、持续写盘。录制中的默认态。</p></div>
+    <div class="hcard"><div class="top"><span class="led" style="background:var(--amber)"></span><span class="hn">降级 · 补帧 / 背压</span></div><div class="hx">#FFB020 Amber</div><p>源帧迟到补上一帧，或写盘短时承压。仍在录。</p></div>
+    <div class="hcard"><div class="top"><span class="led" style="background:var(--orange)"></span><span class="hn">已封存 · 有缺口</span></div><div class="hx">#FF7A2F Orange</div><p>该路超预算，当前段封存、缺口已登记。</p></div>
+    <div class="hcard"><div class="top"><span class="led" style="background:var(--rec)"></span><span class="hn">已失败 · 保留素材</span></div><div class="hx">#FF3B30 Red</div><p>设备断开或编码停摆。保住已有文件，别路继续。</p></div>
+  </div>
+</div></section>
+
+<!-- ============ TYPE / TOKENS ============ -->
+<section class="sec"><div class="wrap">
+  <div class="sec-mark"></div>
+  <h2 class="title">排印与基础 Token<span class="en">Type &amp; Tokens</span></h2>
+  <p class="lede">标题用 <b>Archivo</b>（工业 grotesk，带仪表与标牌感），读数一律 <b>JetBrains Mono</b>——因为它们是真实数据：计时、电平、文件规格。中文用 PingFang 重字重。</p>
+  <div class="split" style="margin-top:28px">
+    <div class="flat">
+      <div class="trow"><span class="sp">CJK 900 / 30</span><span style="font-family:var(--cjk);font-weight:900;font-size:28px;letter-spacing:-.02em">录没录上，一眼就知道</span></div>
+      <div class="trow"><span class="sp">CJK 750 / 17</span><span style="font-family:var(--cjk);font-weight:750;font-size:17px">正在录制 · 双路</span></div>
+      <div class="trow"><span class="sp">Archivo 700 / 15</span><span style="font-family:var(--disp);font-weight:700;font-size:15px;letter-spacing:.04em">SIGNAL · HEALTHY</span></div>
+      <div class="trow"><span class="sp">Body 500 / 13.5</span><span style="font-size:13.5px;color:var(--tx-mid)">素材仅保存在本机，不上传</span></div>
+      <div class="trow"><span class="sp">Mono 600 / 29</span><span style="font-family:var(--mono);font-weight:600;font-size:27px">00:42:17<span style="color:var(--tx-lo);font-size:16px">.08</span></span></div>
+      <div class="trow"><span class="sp">Mono 400 / 11</span><span style="font-family:var(--mono);font-size:11px;color:var(--tx-lo)">camera.mp4 · 1920×1080 · 30fps · −12dB</span></div>
+    </div>
+    <div class="flat">
+      <div class="tok"><span class="k">标题 / UI</span><span class="v">Archivo · PingFang SC</span></div>
+      <div class="tok"><span class="k">读数 / 数据</span><span class="v">JetBrains Mono</span></div>
+      <div class="tok"><span class="k">栅格基数</span><span class="v">4 px</span></div>
+      <div class="tok"><span class="k">窗口宽</span><span class="v">330 px</span></div>
+      <div class="tok"><span class="k">圆角 · 窗口</span><span class="v">16 px</span></div>
+      <div class="tok"><span class="k">圆角 · 机架</span><span class="v">10–11 px</span></div>
+      <div class="tok"><span class="k">圆角 · 读数</span><span class="v">6 px</span></div>
+      <div class="tok"><span class="k">描边</span><span class="v">#33373F</span></div>
+      <div class="tok"><span class="k">阴影</span><span class="v">仅限悬浮窗口</span></div>
+    </div>
+  </div>
+</div></section>
+
+<!-- ============ COMPONENTS ============ -->
+<section class="sec"><div class="wrap">
+  <div class="sec-mark"></div>
+  <h2 class="title">核心组件<span class="en">Components</span></h2>
+  <p class="lede">少量、克制、可组合。每个组件都在后面的界面稿里真实出现。</p>
+  <div class="comp" style="margin-top:28px">
+    <div class="cbox">
+      <div class="cl"><span class="tk"></span>按钮 Buttons</div>
+      <div class="show">
+        <button class="btn btn-rec"><span class="recdot"></span>开始录制</button>
+        <button class="btn btn-stop"><span class="sq"></span>停止并保存</button>
+        <button class="btn btn-ghost">打开素材目录</button>
+        <button class="btn btn-ico"><svg class="ic"><use href="#i-sliders"/></svg></button>
+      </div>
+    </div>
+    <div class="cbox">
+      <div class="cl"><span class="tk"></span>机位分段控件 Segmented</div>
+      <div class="show"><div class="seg"><b>摄像头</b><b>桌面</b><b class="on">双路</b></div></div>
+    </div>
+    <div class="cbox">
+      <div class="cl"><span class="tk"></span>状态芯片 Status</div>
+      <div class="show">
+        <span class="chip"><span class="led" style="background:var(--teal)"></span>准备就绪</span>
+        <span class="chip"><span class="led blink" style="background:var(--rec)"></span>正在录制</span>
+        <span class="chip"><span class="led" style="background:var(--amber)"></span>降级录制</span>
+        <span class="chip"><span class="led" style="background:var(--orange)"></span>有缺口</span>
+      </div>
+    </div>
+    <div class="cbox">
+      <div class="cl"><span class="tk"></span>音频电平 Meter · 一级公民</div>
+      <div class="show">
+        <div class="meter"><i style="height:38%"></i><i style="height:66%"></i><i style="height:92%"></i><i style="height:58%"></i><i style="height:78%"></i><i style="height:44%"></i><i style="height:70%"></i><i style="height:30%"></i><i style="height:54%"></i><i style="height:84%"></i></div>
+        <span style="font-size:12px;color:var(--tx-mid)">话筒 · 正常</span>
+        <div class="meter off" style="margin-left:8px"><i style="height:12%"></i><i style="height:12%"></i><i style="height:12%"></i><i style="height:12%"></i><i style="height:12%"></i></div>
+        <span style="font-size:12px;color:var(--rec)">话筒 · 无信号</span>
+      </div>
+    </div>
+  </div>
+</div></section>
+
+<!-- ============ SCREENS ============ -->
+<section class="sec"><div class="wrap">
+  <div class="sec-mark"></div>
+  <h2 class="title">界面稿<span class="en">Interfaces · 9 screens</span></h2>
+  <p class="screens-lede">按嘉宾真实路径排列：引导 → 设置 → 就绪 → 录制中（健康 / 摄像头中断 / 写盘承压）→ 折叠 → 停止封存 → 异常恢复。<b>录制中三屏是核心</b>，把架构 v2 的四个承诺全摆到台面上。</p>
+
+  <div class="gal">
+
+    <!-- 1 -->
+    <div class="shot">
+      <div class="cap"><span class="n">01</span><span class="t">首次引导 · 权限</span><span class="d">逐项申请，拒绝可一键跳系统设置，不堆术语。</span></div>
+      <div class="stage"><div class="win">
+        <div class="wh"><img src="rec-icon-zsir.png"><span class="wt">庄Sir采访录制助手</span><span class="x"><svg class="ic"><use href="#i-x"/></svg></span></div>
+        <div class="wb">
+          <div class="wstat"><span class="s"><span class="led" style="background:var(--o)"></span>开始前，先开权限</span></div>
+          <div class="wsub">三项都允许，才能录到完整的人物与演示。</div>
+          <div class="src" style="margin-bottom:9px"><div class="sh"><svg class="ic"><use href="#i-mic"/></svg>话筒 · 采访声音<span class="led" style="background:var(--teal)"></span></div><div class="ft" style="border-top:none"><span style="font-size:12px;color:var(--teal)">已允许</span><span class="mt">内建麦克风</span></div></div>
+          <div class="src" style="margin-bottom:9px"><div class="sh"><svg class="ic"><use href="#i-video"/></svg>摄像头 · 人物画面<span class="led" style="background:var(--teal)"></span></div><div class="ft" style="border-top:none"><span style="font-size:12px;color:var(--teal)">已允许</span><span class="mt">内建相机</span></div></div>
+          <div class="src"><div class="sh"><svg class="ic"><use href="#i-monitor"/></svg>屏幕录制 · 桌面演示<span class="led" style="background:var(--amber)"></span></div><div class="ft" style="border-top:none"><button class="btn btn-ghost" style="padding:7px 12px;font-size:12px">打开系统设置</button><span class="mt">待允许</span></div></div>
+          <button class="btn btn-rec bfull" style="margin-top:14px">全部允许，进入录制</button>
+        </div>
+      </div></div>
+    </div>
+
+    <!-- 2 -->
+    <div class="shot">
+      <div class="cap"><span class="n">02</span><span class="t">设备与保存设置</span><span class="d">选设备、选位置、试录确认；录制期间锁定不可换。</span></div>
+      <div class="stage"><div class="win">
+        <div class="wh"><img src="rec-icon-zsir.png"><span class="wt">录制设置</span><span class="x"><svg class="ic"><use href="#i-x"/></svg></span></div>
+        <div class="wb">
+          <div class="wseg"><b>摄像头</b><b>桌面</b><b class="on">双路</b></div>
+          <div class="src" style="margin-bottom:9px"><div class="ft" style="border-top:none"><svg class="ic" style="color:var(--tx-lo)"><use href="#i-video"/></svg><span style="font-size:12.5px;font-weight:600;font-family:var(--cjk)">摄像头</span><span class="mt" style="color:var(--tx-mid)">内建相机 <svg class="ic"><use href="#i-chevd"/></svg></span></div></div>
+          <div class="src" style="margin-bottom:9px"><div class="ft" style="border-top:none"><svg class="ic" style="color:var(--tx-lo)"><use href="#i-mic"/></svg><span style="font-size:12.5px;font-weight:600;font-family:var(--cjk)">话筒</span><span class="mt" style="color:var(--tx-mid)">内建麦克风 <svg class="ic"><use href="#i-chevd"/></svg></span></div></div>
+          <div class="src" style="margin-bottom:9px"><div class="ft" style="border-top:none"><svg class="ic" style="color:var(--tx-lo)"><use href="#i-monitor"/></svg><span style="font-size:12.5px;font-weight:600;font-family:var(--cjk)">显示器</span><span class="mt" style="color:var(--tx-mid)">内建视网膜 <svg class="ic"><use href="#i-chevd"/></svg></span></div></div>
+          <div class="src" style="margin-bottom:13px"><div class="ft" style="border-top:none"><svg class="ic" style="color:var(--tx-lo)"><use href="#i-folder"/></svg><span style="font-size:12.5px;font-weight:600;font-family:var(--cjk)">保存到</span><span class="mt" style="color:var(--tx-mid)">ZSir Recordings <svg class="ic"><use href="#i-chevd"/></svg></span></div></div>
+          <div class="wban info"><svg class="ic"><use href="#i-headph"/></svg><span>建议佩戴耳机，减少外放声音被话筒收进人物素材。</span></div>
+          <button class="btn btn-ghost bfull">做一次试录</button>
+        </div>
+      </div></div>
+    </div>
+
+    <!-- 3 -->
+    <div class="shot">
+      <div class="cap"><span class="n">03</span><span class="t">准备就绪 · 展开</span><span class="d">预览可折叠；主动作醒目；状态青色就绪。</span></div>
+      <div class="stage"><div class="win">
+        <div class="wh"><img src="rec-icon-zsir.png"><span class="wt">庄Sir采访录制助手</span><span class="x"><svg class="ic"><use href="#i-x"/></svg></span></div>
+        <div class="wb">
+          <div class="wstat"><span class="s"><span class="led" style="background:var(--teal)"></span>准备就绪</span><span class="rt">本地保存</span></div>
+          <div class="wsub">素材仅保存在本机</div>
+          <div class="wseg"><b>摄像头</b><b>桌面</b><b class="on">双路</b></div>
+          <div class="prevbar"><span class="l"><svg class="ic"><use href="#i-chevd"/></svg>收起预览</span><span style="color:var(--tx-lo)">尚未录制</span></div>
+          <div class="srcs">
+            <div class="src"><div class="sh"><svg class="ic"><use href="#i-video"/></svg>摄像头 · 话筒</div><div class="scr"><svg class="ic"><use href="#i-video"/></svg></div></div>
+            <div class="src"><div class="sh"><svg class="ic"><use href="#i-monitor"/></svg>桌面 · 系统声</div><div class="scr"><svg class="ic"><use href="#i-monitor"/></svg></div></div>
+          </div>
+          <div class="arow">
+            <button class="btn btn-rec bfull"><span class="recdot"></span>开始录制</button>
+            <button class="btn btn-ico"><svg class="ic"><use href="#i-folder"/></svg></button>
+            <button class="btn btn-ico"><svg class="ic"><use href="#i-sliders"/></svg></button>
+          </div>
+        </div>
+      </div></div>
+    </div>
+
+    <!-- 4 -->
+    <div class="shot">
+      <div class="cap"><span class="n">04</span><span class="t">录制中 · 全部健康</span><span class="core">核心</span><span class="d">计时 + 常驻电平 + 每路健康点 + 采集/写盘/丢帧三态。</span></div>
+      <div class="stage"><div class="win">
+        <div class="wh"><img src="rec-icon-zsir.png"><span class="wt">正在录制 · 双路</span><span class="x"><svg class="ic"><use href="#i-x"/></svg></span></div>
+        <div class="wb">
+          <div class="wstat"><span class="s"><span class="led blink" style="background:var(--rec)"></span>正在录制</span><span class="rt">本地保存</span></div>
+          <div class="wtc">00:42:17<span class="f">.08</span></div>
+          <div class="tri">
+            <div class="c"><div class="th">采集 CAPTURE</div><div class="tv"><span class="led" style="background:var(--teal)"></span>正常</div></div>
+            <div class="c"><div class="th">写盘 DISK</div><div class="tv"><span class="led" style="background:var(--teal)"></span>持续</div></div>
+            <div class="c"><div class="th">丢帧 DROP</div><div class="tv"><span class="num">0</span></div></div>
+          </div>
+          <div class="srcs">
+            <div class="src">
+              <div class="sh"><svg class="ic"><use href="#i-video"/></svg>摄像头<span class="led" style="background:var(--teal)"></span></div>
+              <div class="scr live"><span class="ph">人物画面</span></div>
+              <div class="ft"><div class="meter"><i style="height:50%"></i><i style="height:80%"></i><i style="height:95%"></i><i style="height:60%"></i><i style="height:74%"></i><i style="height:40%"></i></div><span class="mt" style="color:var(--teal)"><svg class="ic"><use href="#i-check"/></svg>话筒</span></div>
+            </div>
+            <div class="src">
+              <div class="sh"><svg class="ic"><use href="#i-monitor"/></svg>桌面<span class="led" style="background:var(--teal)"></span></div>
+              <div class="scr live" style="background:linear-gradient(155deg,#1f2e38,#141b24)"><span class="ph">演示画面</span></div>
+              <div class="ft"><div class="meter"><i style="height:30%"></i><i style="height:54%"></i><i style="height:42%"></i><i style="height:66%"></i><i style="height:36%"></i><i style="height:50%"></i></div><span class="mt" style="color:var(--teal)"><svg class="ic"><use href="#i-check"/></svg>系统声</span></div>
+            </div>
+          </div>
+          <button class="btn btn-stop bfull" style="margin-top:14px"><span class="sq"></span>停止并保存</button>
+        </div>
+      </div></div>
+    </div>
+
+    <!-- 5 -->
+    <div class="shot">
+      <div class="cap"><span class="n">05</span><span class="t">录制中 · 摄像头中断</span><span class="core">核心</span><span class="d">摄像头红、话筒仍绿——声音没断，整场继续。</span></div>
+      <div class="stage"><div class="win">
+        <div class="wh"><img src="rec-icon-zsir.png"><span class="wt">正在录制 · 双路</span><span class="x"><svg class="ic"><use href="#i-x"/></svg></span></div>
+        <div class="wb">
+          <div class="wstat"><span class="s"><span class="led blink" style="background:var(--amber)"></span>录制中 · 一路异常</span><span class="rt">本地保存</span></div>
+          <div class="wtc">00:51:03<span class="f">.44</span></div>
+          <div class="wban err"><svg class="ic"><use href="#i-alert"/></svg><span><b>摄像头中断</b>，话筒仍在保存。恢复后自动开新段。 <span class="tm">中断于 00:50:48</span></span></div>
+          <div class="srcs">
+            <div class="src" style="border-color:rgba(255,59,48,.4)">
+              <div class="sh"><svg class="ic"><use href="#i-video"/></svg>摄像头<span class="led" style="background:var(--rec)"></span></div>
+              <div class="scr"><span class="ph" style="color:var(--rec)">设备已断开</span></div>
+              <div class="ft"><div class="meter"><i style="height:48%"></i><i style="height:82%"></i><i style="height:90%"></i><i style="height:55%"></i><i style="height:70%"></i><i style="height:38%"></i></div><span class="mt" style="color:var(--teal)"><svg class="ic"><use href="#i-check"/></svg>话筒仍录</span></div>
+            </div>
+            <div class="src">
+              <div class="sh"><svg class="ic"><use href="#i-monitor"/></svg>桌面<span class="led" style="background:var(--teal)"></span></div>
+              <div class="scr live" style="background:linear-gradient(155deg,#1f2e38,#141b24)"><span class="ph">演示画面</span></div>
+              <div class="ft"><div class="meter"><i style="height:34%"></i><i style="height:58%"></i><i style="height:44%"></i><i style="height:68%"></i><i style="height:38%"></i><i style="height:52%"></i></div><span class="mt" style="color:var(--teal)"><svg class="ic"><use href="#i-check"/></svg>系统声</span></div>
+            </div>
+          </div>
+          <button class="btn btn-stop bfull" style="margin-top:14px"><span class="sq"></span>停止并保存</button>
+        </div>
+      </div></div>
+    </div>
+
+    <!-- 6 -->
+    <div class="shot">
+      <div class="cap"><span class="n">06</span><span class="t">录制中 · 写盘承压</span><span class="core">核心</span><span class="d">写盘转琥珀、保声音、画面进缓冲；分段轴显缺口。</span></div>
+      <div class="stage"><div class="win">
+        <div class="wh"><img src="rec-icon-zsir.png"><span class="wt">正在录制 · 双路</span><span class="x"><svg class="ic"><use href="#i-x"/></svg></span></div>
+        <div class="wb">
+          <div class="wstat"><span class="s"><span class="led blink" style="background:var(--amber)"></span>降级录制</span><span class="rt">本地保存</span></div>
+          <div class="wtc">01:04:55<span class="f">.12</span></div>
+          <div class="tri">
+            <div class="c"><div class="th">采集 CAPTURE</div><div class="tv"><span class="led" style="background:var(--teal)"></span>正常</div></div>
+            <div class="c"><div class="th">写盘 DISK</div><div class="tv"><span class="led blink" style="background:var(--amber)"></span>承压</div></div>
+            <div class="c"><div class="th">丢帧 DROP</div><div class="tv"><span class="num" style="color:var(--amber)">37</span></div></div>
+          </div>
+          <div class="wban warn"><svg class="ic"><use href="#i-hdd"/></svg><span>磁盘写入变慢，<b>优先保住声音</b>。画面暂存缓冲，未丢对话。</span></div>
+          <div class="tl">
+            <div class="lab"><span>摄像头轨 · 分段</span><span class="g">缺口 2.1s</span></div>
+            <div class="track"><i style="flex:40;background:var(--teal)"></i><i style="flex:3;background:var(--orange)"></i><i style="flex:27;background:var(--teal)"></i></div>
+            <div class="leg"><span><span class="k" style="background:var(--teal)"></span>已写入</span><span><span class="k" style="background:var(--orange)"></span>缺口 · 已登记</span></div>
+          </div>
+          <button class="btn btn-stop bfull" style="margin-top:12px"><span class="sq"></span>停止并保存</button>
+        </div>
+      </div></div>
+    </div>
+
+    <!-- 7 -->
+    <div class="shot">
+      <div class="cap"><span class="n">07</span><span class="t">折叠 · 边缘健康圈</span><span class="d">颜色即状态：青正常 / 琥珀降级 / 红有缺口。点击展开，录制不停。</span></div>
+      <div class="stage"><div class="coll">
+        <div class="cdemo"><div class="dot te"><span class="ring"></span><span class="core"></span></div><div class="lb">正常<span class="tc2">00:42:17</span></div></div>
+        <div class="cdemo"><div class="dot am"><span class="ring"></span><span class="core"></span></div><div class="lb">降级<span class="tc2">01:04:55</span></div></div>
+        <div class="cdemo"><div class="dot"><span class="ring"></span><span class="core"></span></div><div class="lb">有缺口<span class="tc2">00:51:03</span></div></div>
+      </div></div>
+    </div>
+
+    <!-- 8 -->
+    <div class="shot">
+      <div class="cap"><span class="n">08</span><span class="t">停止 · 封存与导出</span><span class="d">三态串成进度；先导临时文件校验再发布，原件哈希不变。</span></div>
+      <div class="stage"><div class="win">
+        <div class="wh"><img src="rec-icon-zsir.png"><span class="wt">正在保存素材</span><span class="x" style="opacity:.3"><svg class="ic"><use href="#i-x"/></svg></span></div>
+        <div class="wb">
+          <div class="wstat"><span class="s"><span class="led blink" style="background:var(--o)"></span>封存并导出中</span></div>
+          <div class="wsub">请勿退出；完成前素材持续受保护。</div>
+          <div class="erow"><span>合并音轨 → camera.mp4</span><span class="ok"><svg class="ic"><use href="#i-check"/></svg>完成</span></div>
+          <div class="erow"><span>导出到临时文件并校验</span><span style="color:var(--tx-mid);font-family:var(--mono);font-size:12px">82%</span></div>
+          <div class="prog"><i style="width:82%"></i></div>
+          <div class="flist">
+            <div class="frow"><svg class="ic"><use href="#i-video"/></svg><span class="fn">camera.mp4</span><span class="fo">已校验</span><span class="fx">1.9 GB</span></div>
+            <div class="frow"><svg class="ic"><use href="#i-monitor"/></svg><span class="fn">desktop.mp4</span><span style="color:var(--tx-mid)">导出中</span><span class="fx">2.4 GB</span></div>
+            <div class="frow"><svg class="ic"><use href="#i-file"/></svg><span class="fn">report.json</span><span class="fo">已写入</span><span class="fx">6 KB</span></div>
+          </div>
+        </div>
+      </div></div>
+    </div>
+
+    <!-- 9 -->
+    <div class="shot">
+      <div class="cap"><span class="n">09</span><span class="t">启动自愈 · 异常恢复</span><span class="d">上次异常退出：按实际锁识别、分段齐全、可一键恢复副本。</span></div>
+      <div class="stage"><div class="win">
+        <div class="wh"><img src="rec-icon-zsir.png"><span class="wt">发现未完成的录制</span><span class="x"><svg class="ic"><use href="#i-x"/></svg></span></div>
+        <div class="wb">
+          <div class="wban info"><svg class="ic"><use href="#i-buoy"/></svg><span>上次录制异常结束。已保住<b>全部音频</b>与可用画面，可生成恢复副本。</span></div>
+          <div class="src" style="margin-bottom:10px">
+            <div class="sh"><svg class="ic"><use href="#i-mic"/></svg>话筒音频 · 完整<span class="led" style="background:var(--teal)"></span></div>
+            <div class="ft" style="border-top:none"><span style="font-size:12px;color:var(--teal)">63 分钟 · 无缺口</span><span class="mt">camera-audio.caf</span></div>
+          </div>
+          <div class="src" style="margin-bottom:13px">
+            <div class="sh"><svg class="ic"><use href="#i-video"/></svg>摄像头画面 · 3 段<span class="led" style="background:var(--orange)"></span></div>
+            <div class="ft" style="border-top:none"><span style="font-size:12px;color:var(--orange)">2 处缺口 · 共 4.3s</span><span class="mt">已登记时间码</span></div>
+          </div>
+          <button class="btn btn-rec bfull">生成恢复副本</button>
+          <div style="text-align:center;margin-top:11px"><span style="font-size:12px;color:var(--tx-lo)">或在素材目录查看原始文件</span></div>
+        </div>
+      </div></div>
+    </div>
+
+  </div>
+</div></section>
+
+<!-- ============ BEHAVIOR ============ -->
+<section class="sec"><div class="wrap">
+  <div class="sec-mark"></div>
+  <h2 class="title">无障碍与行为<span class="en">Accessibility &amp; Behavior</span></h2>
+  <div class="notes" style="margin-top:28px">
+    <div class="note"><h4><svg class="ic"><use href="#i-eye"/></svg>颜色不单独承载意义</h4>
+      <li>每个健康点都配文字与图标</li><li>绿/琥珀/橙/红辅以形状与标签，色盲友好</li><li>深底白字对比度 ≥ WCAG AA</li></div>
+    <div class="note"><h4><svg class="ic"><use href="#i-keyboard"/></svg>键盘与焦点</h4>
+      <li>空格开始／停止，Esc 不关窗防误触</li><li>Tab：状态 → 机位 → 源卡 → 主动作</li><li>录制中停止键始终可达，焦点环 2px</li></div>
+    <div class="note"><h4><svg class="ic"><use href="#i-layers"/></svg>窗口行为</h4>
+      <li>330px 定宽，内容纵向自适应</li><li>15s 无操作折叠为边缘圈，录制不中断</li><li>自身窗口与边缘圈从录屏中排除</li></div>
+    <div class="note"><h4><svg class="ic"><use href="#i-bell"/></svg>通知克制</h4>
+      <li>仅来源级异常弹内嵌横幅，带时间码</li><li>正常静音 / 静态画面不报警</li><li>绝不用模态弹窗打断进行中的采访</li></div>
+    <div class="note"><h4><svg class="ic"><use href="#i-signal"/></svg>双平台一致</h4>
+      <li>macOS / Windows 同一状态模型</li><li>各自保留原生控件质感</li><li>故障处理、素材交付、文案统一</li></div>
+    <div class="note"><h4><svg class="ic"><use href="#i-msg"/></svg>文案原则</h4>
+      <li>说结果不说术语：「话筒仍在保存」</li><li>永远给下一步：恢复、重试、打开设置</li><li>时间码可核对，不含模糊的「可能」</li></div>
+  </div>
+</div></section>
+
+<footer><div class="wrap">
+  唯一视觉合同 Visual Contract v2 · 配套录制可靠性架构方案见 <code>docs/milestones/</code><br>
+  品牌沿用原 REC·Zsir 图标 · 图标取自 Lucide · 色彩语义服务于「不丢采访」· 界面为设计示意，非最终像素。
+</div></footer>
+
+<script>
+// Precise, static waveform/meter — domain object, no looping animation.
+function wave(id, seed, color, dim){
+  const svg=document.getElementById(id); if(!svg) return;
+  const W=600, H=34, n=72, gap=2, bw=(W-(n-1)*gap)/n;
+  let s=seed, rnd=()=>{s=(s*9301+49297)%233280; return s/233280;};
+  let out='';
+  for(let i=0;i<n;i++){
+    const env=Math.sin((i/n)*Math.PI); // envelope
+    const h=Math.max(2,(0.25+0.75*rnd())*env*H*0.92);
+    const x=i*(bw+gap), y=(H-h)/2;
+    const live=rnd()>0.14;
+    out+=`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="1" fill="${live?color:dim}"/>`;
+  }
+  svg.innerHTML=out;
+}
+wave('wv1',7,'#34D4C0','#2a3b3a');
+wave('wv2',23,'#9CA2AD','#2a2e36');
+</script>
+</body>
+</html>
