@@ -70,5 +70,32 @@ public struct RecordingDiagnostics: Codable, Equatable, Sendable {
     public var previewDroppedFrames: UInt64 = 0
     public var queueDepth: Int = 0
     public var queueHighWaterMark: Int = 0
+    public var sourceStallEvents: UInt64 = 0
+    public var sourceStallMaxMs: Double = 0
+    public var writerNotReadyEvents: UInt64 = 0
+    public var writerNotReadyMaxMs: Double = 0
+    public var writerLastSuccessfulWriteUptime: Double = 0
+    public var consecutiveRepeatedFrames: UInt64 = 0
+    public var consecutiveRepeatedFramesMax: UInt64 = 0
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        capturedFrames = try values.decode(UInt64.self, forKey: .capturedFrames)
+        scheduledFrames = try values.decode(UInt64.self, forKey: .scheduledFrames)
+        writtenFrames = try values.decode(UInt64.self, forKey: .writtenFrames)
+        repeatedFrames = try values.decode(UInt64.self, forKey: .repeatedFrames)
+        lateFrames = try values.decode(UInt64.self, forKey: .lateFrames)
+        backpressureFrames = try values.decode(UInt64.self, forKey: .backpressureFrames)
+        previewDroppedFrames = try values.decode(UInt64.self, forKey: .previewDroppedFrames)
+        queueDepth = try values.decode(Int.self, forKey: .queueDepth)
+        queueHighWaterMark = try values.decode(Int.self, forKey: .queueHighWaterMark)
+        sourceStallEvents = try values.decodeIfPresent(UInt64.self, forKey: .sourceStallEvents) ?? 0
+        sourceStallMaxMs = try values.decodeIfPresent(Double.self, forKey: .sourceStallMaxMs) ?? 0
+        writerNotReadyEvents = try values.decodeIfPresent(UInt64.self, forKey: .writerNotReadyEvents) ?? 0
+        writerNotReadyMaxMs = try values.decodeIfPresent(Double.self, forKey: .writerNotReadyMaxMs) ?? 0
+        writerLastSuccessfulWriteUptime = try values.decodeIfPresent(Double.self, forKey: .writerLastSuccessfulWriteUptime) ?? 0
+        consecutiveRepeatedFrames = try values.decodeIfPresent(UInt64.self, forKey: .consecutiveRepeatedFrames) ?? 0
+        consecutiveRepeatedFramesMax = try values.decodeIfPresent(UInt64.self, forKey: .consecutiveRepeatedFramesMax) ?? 0
+    }
 }

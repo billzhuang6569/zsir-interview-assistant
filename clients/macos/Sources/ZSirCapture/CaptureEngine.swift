@@ -11,7 +11,8 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private let mediaQueue = DispatchQueue(label: "zsir.media")
     private let captureQueue = DispatchQueue(label: "zsir.capture")
     private let admissionLock = NSLock()
-    private var admissions: [(CMSampleBuffer, Bool, Bool)] = []
+    private var admissions: [(sample: CMSampleBuffer, camera: Bool, video: Bool, arrival: CMTime?)] = []
+    private var lastCameraVideoArrival: CMTime?
     private var drainScheduled = false
     private var admissionOpen = true
     private let stopGate = RecordingCompletion()
@@ -29,15 +30,16 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var watchdog: DispatchSourceTimer?
 
     private func offer(_ sample: CMSampleBuffer, camera: Bool, video: Bool) {
+        let arrival = video ? CMClockGetTime(CMClockGetHostTimeClock()) : nil
         admissionLock.lock()
         guard admissionOpen else { admissionLock.unlock(); return }
         let limit = video ? 3 : 64
-        if admissions.filter({ $0.1 == camera && $0.2 == video }).count >= limit {
+        if admissions.filter({ $0.camera == camera && $0.video == video }).count >= limit {
             admissionOverflow = true
             if video {
                 if camera { rejectedCameraVideo += 1 } else { rejectedDesktopVideo += 1 }
             }
-        } else { admissions.append((sample, camera, video)) }
+        } else { admissions.append((sample, camera, video, arrival)) }
         let schedule = !drainScheduled
         drainScheduled = true
         admissionLock.unlock()
@@ -59,7 +61,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         admissionLock.unlock()
         camera?.noteIngressRejection(cameraRejected)
         desktop?.noteIngressRejection(desktopRejected)
-        for (sample, isCamera, video) in batch {
+        for (sample, isCamera, video, arrival) in batch {
             if previewOnly { if video { preview(sample, name: isCamera ? "camera" : "desktop") }; continue }
             do {
                 let normalized: CMSampleBuffer
@@ -70,7 +72,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 if startup != nil {
                     startup?.offer(normalized, source: isCamera ? "camera" : "desktop", video: video)
                     if startup?.ready == true, !encoderPreparationInProgress { try prepareStartupEncoders() }
-                } else { write(normalized, to: isCamera ? camera : desktop, video: video) }
+                } else { write(normalized, to: isCamera ? camera : desktop, video: video, arrival: arrival) }
             } catch {
                 if !firstFrames.isCompleted {
                     startup = nil
@@ -334,6 +336,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         let ready = try startup.activate()
         let epoch = ready.epoch
         takeEpoch = epoch
+        lastCameraVideoArrival = nil
         startupDiagnostics = ready.diagnostics
         startupDiagnostics["sourceEpochToAdmissionSeconds"] = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), epoch).seconds
         self.startup = nil
@@ -540,7 +543,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
     }
 
-    private func write(_ sample: CMSampleBuffer, to writer: RecordingTrack?, video: Bool) {
+    private func write(_ sample: CMSampleBuffer, to writer: RecordingTrack?, video: Bool, arrival: CMTime?) {
         guard accepting, let writer else { return }
         admissionLock.lock()
         let boundary = requestedEnd
@@ -553,7 +556,22 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 guard let cropped = try MediaClock.audioSample(sample, atOrAfter: takeEpoch) else { return }
                 admitted = cropped
             }
-            try writer.append(admitted, isVideo: video)
+            var sourceLatenessMs = 0.0
+            if let arrival {
+                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                if pts.isNumeric {
+                    sourceLatenessMs = max(0, CMTimeSubtract(arrival, pts).seconds * 1000)
+                }
+                // A camera can resume with fresh timestamps after a delivery gap.
+                if writer === camera {
+                    if let previous = lastCameraVideoArrival {
+                        let frameInterval = 1 / Double(RecordingTimeline.framesPerSecond)
+                        sourceLatenessMs = max(sourceLatenessMs, (CMTimeSubtract(arrival, previous).seconds - frameInterval) * 1000)
+                    }
+                    lastCameraVideoArrival = arrival
+                }
+            }
+            try writer.append(admitted, isVideo: video, sourceLatenessMs: sourceLatenessMs)
             if video {
                 preview(sample, name: writer === camera ? "camera" : "desktop")
             }
@@ -930,13 +948,19 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     }
 
     private func metrics(_ writer: RecordingTrack) -> [String: Any] {
-        ["videoSamples": writer.videoSamples, "audioSamples": writer.audioSamples,
+        let diagnostics = writer.diagnostics
+        return ["videoSamples": writer.videoSamples, "audioSamples": writer.audioSamples,
          "droppedVideo": writer.droppedVideo, "droppedAudio": writer.droppedAudio,
-         "diagnostics": ["capturedFrames": writer.diagnostics.capturedFrames,
-            "scheduledFrames": writer.diagnostics.scheduledFrames, "writtenFrames": writer.diagnostics.writtenFrames,
-            "repeatedFrames": writer.diagnostics.repeatedFrames, "lateFrames": writer.diagnostics.lateFrames,
-            "backpressureFrames": writer.diagnostics.backpressureFrames, "previewDroppedFrames": writer.diagnostics.previewDroppedFrames, "queueDepth": writer.diagnostics.queueDepth,
-            "queueHighWaterMark": writer.diagnostics.queueHighWaterMark],
+         "diagnostics": ["capturedFrames": diagnostics.capturedFrames,
+            "scheduledFrames": diagnostics.scheduledFrames, "writtenFrames": diagnostics.writtenFrames,
+            "repeatedFrames": diagnostics.repeatedFrames, "lateFrames": diagnostics.lateFrames,
+            "backpressureFrames": diagnostics.backpressureFrames, "previewDroppedFrames": diagnostics.previewDroppedFrames, "queueDepth": diagnostics.queueDepth,
+            "queueHighWaterMark": diagnostics.queueHighWaterMark,
+            "sourceStallEvents": diagnostics.sourceStallEvents, "sourceStallMaxMs": diagnostics.sourceStallMaxMs,
+            "writerNotReadyEvents": diagnostics.writerNotReadyEvents, "writerNotReadyMaxMs": diagnostics.writerNotReadyMaxMs,
+            "writerLastSuccessfulWriteUptime": diagnostics.writerLastSuccessfulWriteUptime,
+            "consecutiveRepeatedFrames": diagnostics.consecutiveRepeatedFrames,
+            "consecutiveRepeatedFramesMax": diagnostics.consecutiveRepeatedFramesMax],
          "ingressQueueDepth": writer.snapshot.ingressQueueDepth,
          "ingressQueueHighWaterMark": writer.snapshot.ingressQueueHighWaterMark,
          "encoderPreparationSeconds": writer.snapshot.encoderPreparationSeconds,
