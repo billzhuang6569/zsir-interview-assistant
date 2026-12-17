@@ -3,7 +3,7 @@
   <h1>庄Sir采访录制助手</h1>
   <p><strong>把采访素材，高清留在嘉宾电脑里。</strong></p>
   <p>选择画面，点击录制。一个安静待在屏幕边缘的本地录制小工具。</p>
-  <p><a href="https://github.com/billzhuang6569/zsir-interview-assistant/releases/tag/v0.6.0">下载 v0.6.0</a> · <a href="#三步开始录制">开始使用</a> · <a href="#能力与验证范围">支持范围</a> · <a href="docs/product.md">产品设计</a></p>
+  <p><a href="https://github.com/billzhuang6569/zsir-interview-assistant/releases/tag/v0.8.0">下载 v0.8.0</a> · <a href="#三步开始录制">开始使用</a> · <a href="#能力与验证范围">支持范围</a> · <a href="docs/product.md">产品设计</a></p>
 </div>
 
 <p align="center">
@@ -16,7 +16,7 @@
 
 | 素材 | 画面与声音 | 适合的内容 |
 | --- | --- | --- |
-| 嘉宾机位 · macOS | 摄像头 + 话筒 | 人物采访、表情与回答 |
+| 嘉宾机位 · macOS / Windows | 摄像头 + 话筒 | 人物采访、表情与回答 |
 | 桌面机位 · macOS / Windows | 显示器 + 系统播放声音 | 软件演示、课件、视频播放 |
 
 macOS 和 Windows 均可选择只录摄像头、只录桌面或同时录两路。桌面声音包含会议、演示及通知等系统播放声音，不主动混入话筒。素材保存到本机，无需账号，无需中转服务器，也不会自动上传。
@@ -30,24 +30,28 @@ macOS 和 Windows 均可选择只录摄像头、只录桌面或同时录两路�
 
 ## 下载
 
-v0.6.0 降低 Mac 待录预览占用、修复原生5K编码失败，并改进 Windows 共享摄像头采集与异常素材恢复。Windows 新后端仍待物理机会议并发验收。六包同版本发布；[实测范围与已知限制](docs/releases/0.6.0.md)随版本保留。
+v0.8.0 新增 Windows x64 高清共享，飞书开会时可独立保存 1080p 人像。Mac 和 Windows 改进了音频保存与故障恢复。[查看发布说明](docs/releases/0.8.0.md)
 
 | 你的电脑 | 下载 | 要求与说明 |
 | --- | --- | --- |
-| Mac · M芯片 | [完整版 ARM64](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.6.0/ZSirCapture-0.6.0-macos-arm64.zip) | macOS13+ |
-| Mac · Intel | [完整版 Intel](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.6.0/ZSirCapture-0.6.0-macos-x86_64.zip) | macOS13+ |
-| 旧版Mac · M芯片 | [macOS12兼容版 ARM64](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.6.0/ZSirCapture-0.6.0-macos12-arm64.zip) | macOS12.3+；桌面不含系统声音 |
-| 旧版Mac · Intel | [macOS12兼容版 Intel](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.6.0/ZSirCapture-0.6.0-macos12-x86_64.zip) | macOS12.3+；桌面不含系统声音 |
-| Windows · Intel / AMD | [Windows x64](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.6.0/ZSirCapture-0.6.0-windows-x64.zip) | Windows10 2004+；解压即用 |
-| Windows · ARM | [Windows ARM64](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.6.0/ZSirCapture-0.6.0-windows-arm64.zip) | Windows11 ARM；编码工具使用x64仿真 |
+| Mac · M芯片 | [完整版 ARM64](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.8.0/ZSirCapture-0.8.0-macos-arm64.zip) | macOS13+ |
+| Mac · Intel | [完整版 Intel](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.8.0/ZSirCapture-0.8.0-macos-x86_64.zip) | macOS13+ |
+| 旧版Mac · M芯片 | [macOS12兼容版 ARM64](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.8.0/ZSirCapture-0.8.0-macos12-arm64.zip) | macOS12.3+；桌面不含系统声音 |
+| 旧版Mac · Intel | [macOS12兼容版 Intel](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.8.0/ZSirCapture-0.8.0-macos12-x86_64.zip) | macOS12.3+；桌面不含系统声音 |
+| Windows · Intel / AMD | [Windows x64](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.8.0/ZSirCapture-0.8.0-windows-x64.zip) | Windows 10 2004+，含可选高清共享组件 |
+| Windows · ARM | [Windows ARM64](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.8.0/ZSirCapture-0.8.0-windows-arm64.zip) | Windows 11 ARM，系统直连，编码工具使用 x64 仿真 |
 
-[发布说明](https://github.com/billzhuang6569/zsir-interview-assistant/releases/tag/v0.6.0) · [SHA256校验](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.6.0/SHA256SUMS.txt) · [编码工具完整源码](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.6.0/recording-tools-source.tar.gz)
+[发布说明](https://github.com/billzhuang6569/zsir-interview-assistant/releases/tag/v0.8.0) · [SHA256校验](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.8.0/SHA256SUMS.txt) · [编码工具完整源码](https://github.com/billzhuang6569/zsir-interview-assistant/releases/download/v0.8.0/recording-tools-source.tar.gz)
 
 Mac完整版在高级设置中提供自动/手动检查和自定义HTTPS清单来源；录制期间不打扰，仅提示下载，不自动安装。macOS12兼容版与Windows本轮不提供版本检测。v0.2.0用户需手动升级一次。
 
+### 飞书与本地高清人像同时录制
+
+Windows x64 首次使用时，退出飞书和助手，以管理员身份运行包内的 `Camera\Install-Camera.cmd`。在助手选择「摄像头」或「摄像头+桌面」，点「开启高清共享给飞书」，再在飞书选 **ZSir Camera**。确认对方看到画面后开始录制。停止录制后仍在共享，会议结束请点「结束共享」。[设备要求和卸载说明](clients/windows/INSTALL.md)
+
 ### 三步开始录制
 
-**1. 打开应用。** Mac 解压后打开「庄Sir采访录制助手.app」，首次打开按引导选择「摄像头」「桌面」或「摄像头+桌面」，逐项允许所需权限，完成后进入录制小窗。拒绝过的权限可通过引导中的「打开系统设置」调整，返回后重新检查；也可稍后从录制设置中继续。Windows完整解压后直接打开 `ZSirCapture.Windows.exe`，保留tools和运行时文件；无需执行脚本或另装.NET。
+**1. 打开应用。** Mac 解压后打开「庄Sir采访录制助手.app」，首次打开按引导选择「摄像头」「桌面」或「摄像头+桌面」，逐项允许所需权限，完成后进入录制小窗。拒绝过的权限可通过引导中的「打开系统设置」调整，返回后重新检查；也可稍后从录制设置中继续。Windows 普通录制完整解压后直接打开 `ZSirCapture.Windows.exe`，保留tools和运行时文件；无需执行脚本或另装.NET。
 
 **2. 选好设备，做一次试录。** 选择要录的画面、声音设备和保存位置，通过实时预览确认构图。说几句话、播放一段声音，停止后检查保存的视频。建议佩戴耳机，减少外放声音被话筒收进人物素材。
 
@@ -66,9 +70,9 @@ Windows已内置编码工具，录制可离线进行。应用尚未取得发行�
 | 在录屏里隐身（可关闭，便于远程协助） | 支持；关闭后自身录制仍排除小窗 | 支持；关闭后小窗会入镜 |
 | 异常素材处理 | 保留原文件，可生成恢复副本 | 保留原素材，可生成恢复副本 |
 
-本版 Mac Apple Silicon 摄像头及双路短录的零起点、精确 1/30 秒时间戳、完整末帧和全量解码检查通过。Windows ARM64 虚拟机短录、预览开关及 7 段逐帧 CFR 检查通过，但连续启停第 3 次触发提交内存预算保护；Windows x64 实机成片 CFR 与解码通过，但同步信号中一次偏差约 447 ms 超出门槛。这些测试未被记为整体稳定性通过。Mac 相机源启动时仍可能出现约 0.1 秒黑画面。
+历史版本 Mac Apple Silicon 摄像头及双路短录的零起点、精确 1/30 秒时间戳、完整末帧和全量解码检查通过。Windows ARM64 虚拟机短录、预览开关及 7 段逐帧 CFR 检查通过，但连续启停第 3 次触发提交内存预算保护；Windows x64 实机成片 CFR 与解码通过，但同步信号中一次偏差约 447 ms 超出门槛。这些测试未被记为整体稳定性通过。Mac 相机源启动时仍可能出现约 0.1 秒黑画面。
 
-**仍需验证**：两小时长录、会议/游戏并发性能、全部旧系统与硬件组合、Final Cut Pro / Premiere 导入；Mac Intel 的本次采集未在物理设备上验证。Windows 编码器按实际探测选择并记录回退，ARM64 包的录制工具通过 x64 仿真运行。完整证据见[本次本地测试记录](docs/testing/0.4.0-local-validation-2026-10-29.md)和[远端测试记录](docs/testing/0.4.0-hosts-2026-10-29.md)。完成保存不等于全部素材质量验收已通过。
+**仍需验证**：两小时长录、会议/游戏并发性能、全部旧系统与硬件组合、Final Cut Pro / Premiere 导入；Mac Intel 的本次采集未在物理设备上验证。Windows 编码器按实际探测选择并记录回退，ARM64 包的录制工具通过 x64 仿真运行。完整证据见[历史本地测试记录](docs/testing/0.4.0-local-validation-2026-10-29.md)和[远端测试记录](docs/testing/0.4.0-hosts-2026-10-29.md)。完成保存不等于全部素材质量验收已通过。
 
 ## 参与开发
 

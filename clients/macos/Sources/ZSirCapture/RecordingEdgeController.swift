@@ -43,7 +43,7 @@ final class RecordingEdgeController {
     func interact(now: TimeInterval = ProcessInfo.processInfo.systemUptime) { lastInteraction = now }
 
     func tick(now: TimeInterval) {
-        let eligible = model.canStop && model.phase == "正在录制" && model.error == nil && window.attachedSheet == nil
+        let eligible = model.canStop && model.phase == "正在录制" && model.error == nil && model.captureHealthy && model.writeStall == nil && window.attachedSheet == nil
         if !eligible {
             eligibleLastTick = false
             lastInteraction = now

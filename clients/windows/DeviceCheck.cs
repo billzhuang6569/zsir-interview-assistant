@@ -49,11 +49,11 @@ internal static class DeviceCheck
             try
             {
                 CapturePrivacy.Check("webcam");
-                var format = CameraDevices.ChooseFormat(available);
                 string partial = Path.Combine(directory, "camera-check-partial.mp4");
-                var input = new SharedCameraInput(cameras[0], format);
+                var input = new SharedCameraInput(cameras[0]);
                 try {
                 await input.StartAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                var format = input.Format;
                 var result = await runner.RunAsync("ffmpeg.exe", ["-hide_banner", "-nostdin", "-n", ..CameraDevices.Input(cameras[0], format, input.PipePath),
                     "-t", "3", "-an", "-c:v", "libx264", "-preset", "veryfast", "-threads", "2", "-b:v", "8000000",
                     "-vf", $"scale={format.Width / 2 * 2}:{format.Height / 2 * 2}", "-r", "30", "-fps_mode", "cfr", "-pix_fmt", "yuv420p",

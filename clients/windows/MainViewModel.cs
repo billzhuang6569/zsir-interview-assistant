@@ -8,7 +8,7 @@ internal sealed class MainViewModel : INotifyPropertyChanged
 {
     public event PropertyChangedEventHandler? PropertyChanged;
     string phase = "准备就绪", detail = "桌面 + 系统声音 · 素材仅保存在本机", timecode = "00:00:00", mode = "desktop", previewState = "等待预览", cameraMessage = "等待预览";
-    bool hasWarning, recording, busy, stealth = true, previewVisible = true, hasTimecode, cameraAvailable = true, canChange = true, canStart;
+    bool hasWarning, degraded, recording, busy, stealth = true, previewVisible = true, hasTimecode, cameraAvailable = true, canChange = true, canStart;
     BitmapSource? cameraImage, desktopImage;
     double micLevel;
     public string Phase { get => phase; internal set { phase = value; Changed(); } }
@@ -29,10 +29,24 @@ internal sealed class MainViewModel : INotifyPropertyChanged
     public BitmapSource? DesktopImage { get => desktopImage; internal set { desktopImage = value; Changed(); } }
     public double MicLevel { get => micLevel; internal set { micLevel = value; Changed(); } }
     public bool HasWarning { get => hasWarning; internal set { hasWarning = value; Changed(); } }
-    public string StatusTone => IsRecording ? "Recording" : IsBusy ? "Busy" : HasWarning || IncludesCamera && !CameraAvailable ? "Warning" : "Ready";
+    public bool IsDegraded { get => degraded; internal set { degraded = value; Changed(); } }
+    public string StatusTone => IsRecording ? (IsDegraded ? "Warning" : "Recording") : IsBusy ? "Busy" : HasWarning || IncludesCamera && !CameraAvailable ? "Warning" : "Ready";
     public bool CameraRetry => CameraMessage == "未检测到摄像头";
     public bool IncludesCamera => Mode is "camera" or "both";
-    public bool IncludesDesktop => Mode is "desktop" or "both";
+    public bool IncludesDesktop => Mode is "desktop" or "both" or "meeting";
+    public bool MeetingSelected => Mode == "meeting";
+    bool canSkipCamera;
+    internal bool CanSkipCamera { get => canSkipCamera; set { if (canSkipCamera != value) { canSkipCamera = value; Changed(); } } }
+    string sharingText = "";
+    public string SharingText { get => sharingText; internal set { if (sharingText != value) { sharingText = value; Changed(); } } }
+    public bool Sharing => SharingText.Length > 0;
+    internal static bool SupportsSharing => System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64;
+    public bool ShowShareButton => SupportsSharing && IncludesCamera && (!IsBusy || Sharing);
+    public string ShareButton => Sharing ? SharingText + (IsBusy ? "" : " · 结束共享") : "开启高清共享给飞书";
+    public bool CanToggleSharing => !IsBusy && (CanChange || Sharing);
+    public bool CanReleaseCamera => !Sharing && (IsRecording || CanSkipCamera) && IncludesCamera && CameraAvailable;
+    public bool CameraRecording => IsRecording && CameraAvailable;
+    public bool ShowMicLevel => IncludesCamera && IsRecording;
     public bool CameraSelected => Mode == "camera";
     public bool DesktopSelected => Mode == "desktop";
     public bool BothSelected => Mode == "both";

@@ -51,6 +51,16 @@ for platform, arch, edition, minimum in [
             assert f'ZSirCapture.Windows/{version}' in deps['libraries']
             for required in ['tools/ffmpeg.exe', 'tools/ffprobe.exe', 'tools/FFmpeg-LICENSE.txt', 'tools/x264-LICENSE.txt', 'tools/SOURCE-NOTICE.md']:
                 assert prefix + required in names
+            camera = prefix + 'Camera/'
+            if arch == 'x64':
+                for file in ['Install-Camera.cmd', 'Uninstall-Camera.cmd', 'softcam-LICENSE.txt', 'Microsoft-LICENSE.txt']:
+                    assert z.read(names[camera + file]), file
+                for bits, machine in [(32, 0x14c), (64, 0x8664)]:
+                    dll = z.read(names[camera + f'ZSirCamera{bits}.dll'])
+                    offset = struct.unpack_from('<I', dll, 0x3c)[0]
+                    assert struct.unpack_from('<4sH', dll, offset) == (b'PE\0\0', machine), name
+            else:
+                assert not any(n.startswith(camera) for n in names), name
             for line in z.read(names[prefix + 'TOOLS-SHA256SUMS.txt']).decode('utf-8-sig').splitlines():
                 digest, entry = line.split('  ', 1)
                 assert hashlib.sha256(z.read(names[prefix + entry])).hexdigest() == digest.lower()
@@ -62,7 +72,7 @@ source = a.directory / 'recording-tools-source.tar.gz'
 assert source.is_file(), 'Corresponding source missing'
 sums.append(f'{hashlib.sha256(source.read_bytes()).hexdigest()}  {source.name}')
 release = dict(version=version, publishedAt=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-               summary='降低Mac待录预览占用，修复原生5K录制，并改进Windows摄像头共享与素材恢复。',
+               summary='Windows x64 新增高清共享，可在飞书开会时独立录制 1080p 人像。Mac 和 Windows 改进音频保存和故障恢复。',
                releaseURL=f'https://github.com/billzhuang6569/zsir-interview-assistant/releases/tag/v{version}', assets=assets)
 history = []
 if a.previous:

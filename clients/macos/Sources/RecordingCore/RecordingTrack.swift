@@ -6,16 +6,17 @@ public final class RecordingTrack: @unchecked Sendable {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private let writer: MovieWriter
-    private typealias IngressSample = (sample: CMSampleBuffer, video: Bool, sourceLatenessMs: Double)
-    private var samples: [IngressSample] = []
-    private var videoDepth = 0
-    private var audioDepth = 0
+    private let archive: AudioArchive?
+    private let output: URL
+    private let videoURL: URL
+    private let finished = RecordingCompletion()
+    private var samples: [(sample: CMSampleBuffer, lateness: Double)] = []
     private var ingressHighWater = 0
     private var rejectedVideo: UInt64 = 0
-    private var rejectedAudio: UInt64 = 0
     private var previewDrops: UInt64 = 0
     private var drainScheduled = false
     private var advanceScheduled = false
+    private var reduceRate = false
     private var requestedAdvance: (CMTime, Bool)?
     private var end: CMTime?
     private var closed = false
@@ -26,6 +27,12 @@ public final class RecordingTrack: @unchecked Sendable {
         public var audioSamples = 0
         public var droppedVideo = 0
         public var droppedAudio = 0
+        public var audioError: String?
+        public var audioWriteUptime = 0.0
+        public var audioGapCount = 0
+        public var insertedAudioFrames: Int64 = 0
+        public var trimmedAudioFrames: Int64 = 0
+        public var audioGaps: [[Double]] = []
         public var videoCodec = ""
         public var width: Int32 = 0
         public var height: Int32 = 0
@@ -48,7 +55,12 @@ public final class RecordingTrack: @unchecked Sendable {
     public let encoderPolicy: String
 
     public init(url: URL, epoch: CMTime, videoBitRate: Int = 12_000_000, includesAudio: Bool = true) {
-        writer = MovieWriter(url: url, epoch: epoch, videoBitRate: videoBitRate, includesAudio: includesAudio)
+        output = url
+        let stem = url.deletingPathExtension().lastPathComponent
+        let dir = url.deletingLastPathComponent()
+        videoURL = includesAudio ? dir.appendingPathComponent("\(stem)-video.mp4") : url
+        archive = includesAudio ? AudioArchive(url: dir.appendingPathComponent("\(stem)-audio.mp4"), epoch: epoch) : nil
+        writer = MovieWriter(url: videoURL, epoch: epoch, videoBitRate: videoBitRate, includesAudio: false, frameBudget: 4)
         queue = DispatchQueue(label: "zsir.writer.\(url.lastPathComponent)")
         self.includesAudio = includesAudio
         self.videoBitRate = videoBitRate
@@ -58,6 +70,18 @@ public final class RecordingTrack: @unchecked Sendable {
     public var snapshot: Snapshot {
         lock.lock(); defer { lock.unlock() }
         var copy = state
+        if let audio = archive?.status {
+            copy.audioSamples = audio.packets
+            copy.droppedAudio = audio.dropped
+            copy.audioError = audio.error
+            copy.audioWriteUptime = audio.lastWrite
+            copy.lastAudioSeconds = audio.end
+            copy.firstAudioAppendSeconds = audio.firstAppend
+            copy.audioGapCount = audio.gapCount
+            copy.insertedAudioFrames = audio.insertedFrames
+            copy.trimmedAudioFrames = audio.trimmedFrames
+            copy.audioGaps = audio.gaps
+        }
         copy.ingressQueueDepth = samples.count
         copy.ingressQueueHighWaterMark = ingressHighWater
         return copy
@@ -84,18 +108,21 @@ public final class RecordingTrack: @unchecked Sendable {
         }
     }
 
-    public func begin(at epoch: CMTime, firstVideo: CMSampleBuffer, audio: [CMSampleBuffer]) {
+    public func begin(at epoch: CMTime, firstVideo: CMSampleBuffer?, audio: [CMSampleBuffer]) {
+        archive?.begin(epoch)
+        for sample in audio { archive?.offer(sample) }
         queue.async { [self] in
-            lock.lock(); let stopped = closed; lock.unlock()
-            guard !stopped else { return }
             perform {
                 try writer.begin(at: epoch)
-                try writer.append(firstVideo, isVideo: true)
-                try writer.advance(to: epoch)
-                for sample in audio { try writer.append(sample, isVideo: false) }
+                if let firstVideo {
+                    try writer.append(firstVideo, isVideo: true)
+                    try writer.advance(to: epoch)
+                }
             }
         }
     }
+
+    package func noteAudioLoss(_ amount: Int = 1) { archive?.noteLoss(amount) }
 
     public func append(_ sample: CMSampleBuffer, isVideo: Bool) throws {
         try append(sample, isVideo: isVideo, sourceLatenessMs: 0)
@@ -104,18 +131,19 @@ public final class RecordingTrack: @unchecked Sendable {
     package func append(_ sample: CMSampleBuffer, isVideo: Bool, sourceLatenessMs: Double) throws {
         lock.lock()
         guard !closed else { lock.unlock(); return }
-        if let error = state.error { lock.unlock(); throw RecordingError(error) }
-        if isVideo, videoDepth >= 90, let oldestVideo = samples.firstIndex(where: { $0.video }) {
-            samples.remove(at: oldestVideo)
-            videoDepth -= 1
-            rejectedVideo += 1
-        } else if !isVideo, audioDepth >= 64 {
-            rejectedAudio += 1
+        if !isVideo {
+            archive?.offer(sample)
             lock.unlock()
             return
         }
-        samples.append((sample, isVideo, sourceLatenessMs))
-        if isVideo { videoDepth += 1 } else { audioDepth += 1 }
+        if let error = state.error { lock.unlock(); throw RecordingError(error) }
+        let bytes = CMSampleBufferGetImageBuffer(sample).map { CVPixelBufferGetDataSize($0) } ?? 0
+        let limit = min(4, max(1, 24_000_000 / max(1, bytes)))
+        while samples.count >= limit {
+            samples.removeFirst()
+            rejectedVideo += 1
+        }
+        samples.append((sample, sourceLatenessMs))
         ingressHighWater = max(ingressHighWater, samples.count)
         let schedule = !drainScheduled
         drainScheduled = true
@@ -128,6 +156,10 @@ public final class RecordingTrack: @unchecked Sendable {
     }
     public func notePreviewDrop() {
         lock.lock(); previewDrops += 1; lock.unlock()
+    }
+
+    package func setReducedRate(_ reduced: Bool) {
+        lock.lock(); reduceRate = reduced; lock.unlock()
     }
 
     /// Coalesce scheduler wakeups, including while this writer is blocked. A
@@ -143,6 +175,7 @@ public final class RecordingTrack: @unchecked Sendable {
         if schedule {
             queue.async { [self] in
                 lock.lock()
+                writer.halfRate = reduceRate
                 let target = requestedAdvance
                 let boundary = end
                 requestedAdvance = nil
@@ -166,20 +199,17 @@ public final class RecordingTrack: @unchecked Sendable {
         lock.lock()
         let batch = samples
         samples.removeAll()
-        videoDepth = 0; audioDepth = 0
         let rejected = rejectedVideo; rejectedVideo = 0
-        let audioRejected = rejectedAudio; rejectedAudio = 0
         let drops = previewDrops; previewDrops = 0
         drainScheduled = false
         let boundary = end
         lock.unlock()
         writer.noteIngressRejection(rejected)
-        writer.noteAudioIngressRejection(audioRejected)
         for _ in 0..<drops { writer.notePreviewDrop() }
         perform {
-            for (sample, video, sourceLatenessMs) in batch {
+            for (sample, sourceLatenessMs) in batch {
                 if let boundary, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), boundary) >= 0 { continue }
-                try writer.append(sample, isVideo: video, sourceLatenessMs: sourceLatenessMs)
+                try writer.append(sample, isVideo: true, sourceLatenessMs: sourceLatenessMs)
             }
         }
     }
@@ -209,15 +239,35 @@ public final class RecordingTrack: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func finish(at boundary: CMTime? = nil, _ completion: @escaping (Result<Void, Error>) -> Void) {
-        lock.lock(); closed = true; end = boundary; lock.unlock()
+    public func finish(at boundary: CMTime? = nil, beforeExport: @escaping () -> Void = {},
+                       _ completion: @escaping (Result<Void, Error>) -> Void) {
+        finished.observe(completion)
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true; end = boundary; lock.unlock()
+        let sound = RecordingCompletion()
+        if let archive { archive.finish { sound.complete($0) } }
+        else { sound.complete(.success(())) }
         queue.async { [self] in
             drain()
             writer.finish(at: boundary) { [self] result in
-                queue.async {
-                    self.publish()
-                    if let error = self.snapshot.error { completion(.failure(RecordingError(error))) }
-                    else { completion(result) }
+                sound.observe { [self] soundResult in
+                    queue.async { [self] in
+                        publish()
+                        do {
+                            try result.get()
+                            if let error = snapshot.error { throw RecordingError(error) }
+                            try soundResult.get()
+                        } catch { self.finished.complete(.failure(error)); return }
+                        guard let archive else { self.finished.complete(.success(())); return }
+                        beforeExport()
+                        Task { [self] in
+                            do {
+                                try await AudioArchive.combine(video: self.videoURL, audio: archive.url, output: self.output)
+                                self.finished.complete(.success(()))
+                            } catch { self.finished.complete(.failure(error)) }
+                        }
+                    }
                 }
             }
         }

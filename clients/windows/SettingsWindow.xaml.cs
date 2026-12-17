@@ -1,11 +1,11 @@
+using System.Drawing;
+using System.Windows.Media.Imaging;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Drawing;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
@@ -18,18 +18,19 @@ public partial class SettingsWindow : Window
     readonly DispatcherTimer previewTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     readonly SemaphoreSlim previewGate = new(1, 1);
     static readonly string[] Profiles = ["balanced", "detailed", "native"], Levels = ["compact", "standard", "high"];
-    IdlePreview? idleCamera;
     Loopback? mic;
     string? micFile;
     bool closing, closeReady, closed, recovering, loading = true, syncing;
-    int pendingFrame;
     HwndSource? source;
     internal bool IsAdvanced { get; private set; }
     internal IntPtr Handle => new WindowInteropHelper(this).Handle;
     internal SettingsWindow(MainWindow owner, RecordingController controller)
     {
         InitializeComponent(); Owner = owner; this.controller = controller; options = controller.Options;
-        CameraCard.Visibility = options.IncludesCamera ? Visibility.Visible : Visibility.Collapsed;
+        CameraCard.Visibility = options.IncludesMicrophone ? Visibility.Visible : Visibility.Collapsed;
+        CameraPicker.Visibility = options.IncludesCamera ? Visibility.Visible : Visibility.Collapsed;
+        if (options.IncludesCamera && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100)) CameraSharing.Visibility = Visibility.Visible;
+        if (options.Mode == "meeting") InputTitle.Text = "话筒 · 摄像头留给会议软件";
         DesktopCard.Visibility = options.IncludesDesktop ? Visibility.Visible : Visibility.Collapsed;
         OutputSize.ItemsSource = new[] { "均衡 · 最长边 1920 像素", "1440p · 最长边 2560 像素", "原始尺寸" };
         int profileIndex = Array.IndexOf(Profiles, options.OutputProfile); OutputSize.SelectedIndex = profileIndex >= 0 ? profileIndex : 2;
@@ -37,7 +38,6 @@ public partial class SettingsWindow : Window
         CaptureAudio.IsChecked = options.SystemAudio; Audio.IsEnabled = options.SystemAudio;
         previewTimer.Tick += (_, _) => {
             MicLevel.Value = Math.Clamp((mic?.Peak ?? 0) * 100, 0, 100);
-            if (idleCamera?.Failure != null) SetCameraState("摄像头预览中断：" + idleCamera.Failure.Message);
         };
         controller.ControlsChanged += SyncStealth;
         SourceInitialized += (_, _) =>
@@ -46,7 +46,7 @@ public partial class SettingsWindow : Window
             CaptureVisibility.Apply(Handle, controller.StealthInCapture);
         };
         Loaded += async (_, _) => { FitWindow(); await ReloadCamerasAsync(); };
-        StateChanged += async (_, _) => await RestartCameraPreviewAsync();
+        StateChanged += async (_, _) => await RestartMicPreviewAsync();
         Closing += OnClosing;
         Closed += (_, _) => { closed = true; previewTimer.Stop(); controller.ControlsChanged -= SyncStealth; source?.RemoveHook(WindowMessage); };
         UpdatePaths(); ReloadDevices(); SyncStealth(); loading = false;
@@ -63,15 +63,15 @@ public partial class SettingsWindow : Window
         try { change(); options.Save(); controller.DetectDevices(); UpdateEstimate(); }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "录制设置未能保存", MessageBoxButton.OK, MessageBoxImage.Warning); }
     }
-    async void CameraChanged(object sender, SelectionChangedEventArgs e)
+    void CameraChanged(object sender, SelectionChangedEventArgs e)
     {
         if (loading || Cameras.SelectedItem is not CameraDevice device) return;
-        Change(() => options.CameraId = device.Id); await RestartCameraPreviewAsync();
+        Change(() => options.CameraId = device.Id);
     }
     async void MicrophoneChanged(object sender, SelectionChangedEventArgs e)
     {
         if (loading || Microphones.SelectedItem is not AudioDevice device) return;
-        Change(() => options.MicrophoneId = device.Id); await RestartCameraPreviewAsync();
+        Change(() => options.MicrophoneId = device.Id); await RestartMicPreviewAsync();
     }
     void AudioChanged(object sender, SelectionChangedEventArgs e) { if (!loading && Audio.SelectedItem is AudioDevice device) Change(() => options.AudioId = device.Id); }
     void DisplayChanged(object sender, SelectionChangedEventArgs e) { if (!loading && Displays.SelectedItem is DisplayChoice display) Change(() => options.ScreenId = display.Id); }
@@ -86,7 +86,7 @@ public partial class SettingsWindow : Window
         Back.Visibility = value ? Visibility.Visible : Visibility.Collapsed; Advanced.Visibility = value ? Visibility.Collapsed : Visibility.Visible;
         Heading.Text = value ? "高级设置" : "录制设置"; Done.Content = value ? "返回" : "完成";
         Done.Style = (Style)FindResource(value ? typeof(Button) : "AccentButton");
-        Viewport.ScrollToHome(); UpdatePaths(); UpdateLayout(); _ = RestartCameraPreviewAsync();
+        Viewport.ScrollToHome(); UpdatePaths(); UpdateLayout(); _ = RestartMicPreviewAsync();
     }
     void AdvancedClick(object sender, RoutedEventArgs e) => ShowAdvanced(true);
     void BackClick(object sender, RoutedEventArgs e) => ShowAdvanced(false);
@@ -109,6 +109,11 @@ public partial class SettingsWindow : Window
         recovering = true; Root.IsEnabled = false;
         try { await controller.RecoverAsync(); }
         finally { recovering = false; Root.IsEnabled = true; SyncStealth(); }
+    }
+    void CameraSharingClick(object sender, RoutedEventArgs e)
+    {
+        try { Process.Start(new ProcessStartInfo("ms-settings:camera") { UseShellExecute = true }); }
+        catch (Exception ex) { SetCameraState("无法打开系统相机设置，" + ex.Message); }
     }
     void PrivacyClick(object sender, RoutedEventArgs e) => Process.Start(new ProcessStartInfo("ms-settings:privacy-" + (CameraState.Text.Contains("摄像头") ? "webcam" : "microphone")) { UseShellExecute = true });
     internal void SyncStealth()
@@ -167,8 +172,8 @@ public partial class SettingsWindow : Window
         try
         {
             await controller.ReleaseIdleForSettingsAsync();
-            await previewGate.WaitAsync(); try { await StopCameraPreviewAsync(); } finally { previewGate.Release(); }
-            var devices = await CameraDevices.DiscoverAsync(controller.Tools);
+            await previewGate.WaitAsync(); try { await StopMicPreviewAsync(); } finally { previewGate.Release(); }
+            List<CameraDevice> devices = options.IncludesCamera ? await CameraDevices.DiscoverAsync(controller.Tools) : [];
             if (closing || closed) return;
             loading = true;
             try
@@ -179,10 +184,10 @@ public partial class SettingsWindow : Window
                 Microphones.Items.Clear(); foreach (var device in CoreAudio.Devices(1)) Microphones.Items.Add(device);
                 Microphones.SelectedItem = Microphones.Items.Cast<AudioDevice>().FirstOrDefault(d => d.Id == options.MicrophoneId);
                 if (Microphones.SelectedIndex < 0) { var missing = new AudioDevice(options.MicrophoneId, "原话筒已断开，请重新选择"); Microphones.Items.Add(missing); Microphones.SelectedItem = missing; }
-                SetCameraState(devices.Count == 0 ? CameraDevices.NoCamera : "");
+                SetCameraState(options.IncludesCamera ? (devices.Count == 0 ? CameraDevices.NoCamera : "开始录制时才会打开摄像头") : "");
             }
             finally { loading = false; }
-            await RestartCameraPreviewAsync();
+            await RestartMicPreviewAsync();
         }
         catch (Exception ex) { if (!closed) SetCameraState(ex.Message); }
     }
@@ -191,58 +196,24 @@ public partial class SettingsWindow : Window
         CameraState.Text = message; CameraState.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         Privacy.Visibility = message.Contains("Windows 隐私设置禁止") ? Visibility.Visible : Visibility.Collapsed;
     }
-    async Task StopCameraPreviewAsync()
+    async Task StopMicPreviewAsync()
     {
         previewTimer.Stop();
-        await Task.WhenAll(idleCamera?.StopAsync() ?? Task.CompletedTask, mic?.StopAsync() ?? Task.CompletedTask);
-        idleCamera?.Dispose(); idleCamera = null;
+        if (mic != null) await mic.StopAsync();
         if (mic?.IsActive == true) throw new IOException("话筒仍在释放中");
         mic = null;
         if (micFile != null) { File.Delete(micFile); micFile = null; }
     }
-    async Task RestartCameraPreviewAsync()
+    async Task RestartMicPreviewAsync()
     {
         await previewGate.WaitAsync();
         try
         {
-            await StopCameraPreviewAsync();
-            if (controller.LayoutOnly || closing || closed || !IsVisible || IsAdvanced || !options.IncludesCamera || WindowState == WindowState.Minimized || !controller.CanChangeStealth) return;
+            await StopMicPreviewAsync();
+            if (controller.LayoutOnly || closing || closed || !IsVisible || IsAdvanced || !options.IncludesMicrophone || WindowState == WindowState.Minimized || !controller.CanChangeStealth) return;
             await controller.ReleaseIdleForSettingsAsync();
-            string cameraId = options.CameraId, microphoneId = options.MicrophoneId;
-            var device = await CameraDevices.ResolveAsync(controller.Tools, cameraId);
-            if (!CameraDevices.Fake) { CapturePrivacy.Check("webcam"); CapturePrivacy.Check("microphone"); }
-            var format = CameraDevices.ChooseFormat(await CameraDevices.FormatsAsync(controller.Tools, device));
-            if (closing || closed || IsAdvanced || WindowState == WindowState.Minimized || options.CameraId != cameraId || options.MicrophoneId != microphoneId) return;
-            SetCameraState("");
-            loading = true;
-            try
-            {
-                if (Cameras.SelectedItem is CameraDevice selected)
-                {
-                    int index = Cameras.SelectedIndex;
-                    Cameras.Items[index] = new CameraDevice(selected.Id, $"{device.Name}（{format.Width}×{format.Height} · {format.Vcodec ?? format.PixelFormat} {format.Fps:0.#}）");
-                    Cameras.SelectedIndex = index;
-                }
-            }
-            finally { loading = false; }
-            idleCamera = new IdlePreview(controller.Tools, Rectangle.Empty, bytes =>
-            {
-                if (closing || closed || Interlocked.Exchange(ref pendingFrame, 1) != 0) return;
-                try
-                {
-                    Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
-                    {
-                        try
-                        {
-                            // Keep validating the acquired camera stream while this page owns the device.
-                            if (!closing && !closed && !IsAdvanced) _ = RecordingController.DecodeFrame(bytes);
-                        }
-                        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or FormatException or System.Runtime.InteropServices.COMException) { }
-                        finally { Interlocked.Exchange(ref pendingFrame, 0); }
-                    }));
-                }
-                catch (InvalidOperationException) { Interlocked.Exchange(ref pendingFrame, 0); }
-            }, device, format);
+            if (!CameraDevices.Fake) CapturePrivacy.Check("microphone");
+            string microphoneId = options.MicrophoneId;
             micFile = Path.Combine(Path.GetTempPath(), "zsir-mic-preview-" + Guid.NewGuid().ToString("N") + ".wav"); mic = new Loopback();
             await mic.StartAsync(micFile, microphoneId, microphone: true, synthetic: CameraDevices.Fake).WaitAsync(TimeSpan.FromSeconds(10));
             previewTimer.Start();
@@ -257,7 +228,7 @@ public partial class SettingsWindow : Window
         closing = true; if (controller.LayoutOnly) { closeReady = true; return; }
         e.Cancel = true; Root.IsEnabled = false;
         await Task.Yield();
-        try { await RestartCameraPreviewAsync(); closeReady = true; Close(); }
+        try { await RestartMicPreviewAsync(); closeReady = true; Close(); }
         catch (Exception ex) { closing = false; Root.IsEnabled = true; SetCameraState("设备尚未释放：" + ex.Message); }
     }
     IntPtr WindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)

@@ -43,6 +43,14 @@ struct CaptureView: View {
                 hasDrops: model.droppedVideo > 0, writeStall: model.writeStall,
                 exportStatus: model.exportStatus, accent: accent
             )
+            if let error = model.error {
+                HStack(alignment: .top) {
+                    Text(error).font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    Spacer()
+                    Button("知道了") { model.error = nil }.controlSize(.small)
+                }
+            }
             if !model.pendingRecovery.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("发现 \(model.pendingRecovery.count) 条未完成录制，是否生成恢复副本？")
@@ -66,7 +74,7 @@ struct CaptureView: View {
                             .font(.system(size: 9, weight: .semibold)).frame(width: 10)
                         Text(model.previewVisible ? "收起预览" : "展开预览")
                         Spacer()
-                        Text(model.canStop || model.idlePreviewLive ? "实时画面" : (model.idlePreviewError == nil ? "等待预览" : "预览不可用"))
+                        Text(model.previewPaused ? "预览已暂停" : model.canStop || model.idlePreviewLive ? "实时画面" : (model.idlePreviewError == nil ? "等待预览" : "预览不可用"))
                             .foregroundStyle(.tertiary)
                     }.font(.system(size: 11)).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundStyle(.secondary)
@@ -126,9 +134,7 @@ struct CaptureView: View {
             model.setPreviewWindowVisible(true)
             permissions.present(for: model.mode, busy: model.busy, firstLaunch: true)
         }
-        .alert("录制提示", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-            Button("知道了") { model.error = nil }
-        } message: { Text(model.error ?? "") }
+
     }
 }
 

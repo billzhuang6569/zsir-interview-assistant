@@ -32,11 +32,11 @@ internal sealed class RecordingController : IDisposable
     string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ZSir Recordings");
     string? lastFolder;
     Recorder? recorder;
-    IdlePreview? idleCamera, idlePreview;
+    IdlePreview? idlePreview;
     AudioDevice? selectedAudio;
-    string idleCameraId = "", idleDesktopId = "";
-    int pendingCameraPreview, pendingPreview, idlePreviewGeneration, idleCameraGeneration;
-    DateTime nextIdlePreviewAttempt, nextDesktopPreviewAttempt;
+    string idleDesktopId = "";
+    int pendingCameraPreview, pendingPreview, idlePreviewGeneration;
+    DateTime nextDesktopPreviewAttempt;
     bool disposed, excluded, settingsOpen;
     public MainViewModel ViewModel { get; } = new();
     public string Tools { get; }
@@ -51,14 +51,29 @@ internal sealed class RecordingController : IDisposable
     public bool IsBusy => ViewModel.IsBusy;
     public string Timecode => ViewModel.Timecode;
     public bool StealthInCapture => options.StealthInCapture;
-    public bool CanChangeStealth => !IsBusy && !IsRecording && recorder?.CleanupPending != true;
-    public bool CanStartRecording => CanChangeStealth && host.IsEnabled && (!StealthInCapture || excluded);
+    HdCameraBridge? bridge;
+    public bool Sharing => bridge != null;
+    public bool CameraInstalled
+    {
+        get
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(@"CLSID\{AE0D4D1A-4D9D-4326-B45F-EFAC475230FE}\InprocServer32");
+                return key?.GetValue(null) is string path && File.Exists(path);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException) { return false; }
+        }
+    }
+    bool Ready => !IsBusy && !IsRecording && recorder?.CleanupPending != true;
+    public bool CanChangeStealth => Ready && !Sharing;
+    public bool CanStartRecording => Ready && (bridge == null || bridge.Healthy) && host.IsEnabled && (!StealthInCapture || excluded);
     public event Action? ControlsChanged;
 
     public RecordingController(string tools, IRecordingHost host, Dispatcher dispatcher, bool automation = false, bool layoutOnly = false)
     {
         Tools = tools; this.host = host; this.dispatcher = dispatcher; Automation = automation; LayoutOnly = layoutOnly;
-        ViewModel.Mode = options.Mode; ViewModel.Stealth = StealthInCapture;
+        ViewModel.Mode = options.Mode; ViewModel.CameraMessage = IdleCameraMessage; UpdatePreviewState(); ViewModel.Stealth = StealthInCapture;
         ViewModel.Detail = ModeDetail();
         try
         {
@@ -69,20 +84,154 @@ internal sealed class RecordingController : IDisposable
         timer = new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Background, async (_, _) => await TickAsync(), dispatcher);
         if (layoutOnly) timer.Stop();
     }
-    string ModeDetail() => (options.Mode == "camera" ? "摄像头 + 话筒" : options.Mode == "both" ? "摄像头 + 桌面" : "桌面 + 系统声音") + " · 素材仅保存在本机";
+    string IdleCameraMessage => Sharing ? "请在飞书查看画面" : "录制时开启";
+
+    public async Task ToggleSharingAsync()
+    {
+        if (IsBusy || !options.IncludesCamera || (!Sharing && !CanChangeStealth)) return;
+        ViewModel.IsBusy = true;
+        LastError = null;
+        bool ending = Sharing;
+        ViewModel.Phase = ending ? "正在结束共享" : "正在开启共享";
+        SyncControls();
+        try
+        {
+            if (bridge != null)
+            {
+                await EndSharingAsync();
+                ViewModel.Detail = ModeDetail();
+            }
+            else
+            {
+                CapturePrivacy.Check("webcam");
+                var device = await CameraDevices.ResolveAsync(Tools, options.CameraId);
+                bridge = new HdCameraBridge(device);
+                await bridge.StartAsync();
+                ViewModel.Detail = "飞书请选择 ZSir Camera，确认对方看到画面后再录制。";
+            }
+            ViewModel.Phase = "准备就绪";
+            ViewModel.CameraAvailable = true;
+            ViewModel.CameraMessage = IdleCameraMessage;
+        }
+        catch (Exception ex)
+        {
+            if (ending)
+            {
+                ViewModel.Phase = "共享已停止";
+                ShowError(new IOException("摄像头释放延迟，请稍候。若长时间未恢复，请退出助手后重试。", ex), modal: false);
+                return;
+            }
+            try { await EndSharingAsync(); } catch { }
+            ViewModel.Phase = "摄像头共享异常";
+            ShowError(new IOException("请先关闭飞书的实体摄像头，确认支持 1080p 后重试。" + ex.Message, ex));
+        }
+        finally { ViewModel.IsBusy = false; SyncSharing(); SyncControls(); UpdatePreviewState(); }
+    }
+
+    async Task EndSharingAsync()
+    {
+        if (bridge == null) return;
+        var pending = bridge.StopAsync();
+        try { await pending.WaitAsync(TimeSpan.FromSeconds(5)); }
+        finally { if (pending.IsCompleted) bridge = null; }
+    }
+
+    public async Task CloseSharingAsync()
+    {
+        ViewModel.IsBusy = true;
+        SyncControls();
+        try { await EndSharingAsync(); }
+        catch (Exception ex) { LastError = ex; }
+    }
+
+    void SyncSharing()
+    {
+        string label = bridge == null ? "" : bridge.Stopping ? "正在释放摄像头" :
+            bridge.Healthy ? "1080p 共享中 · ZSir Camera" : "共享中断 · 请检查飞书画面";
+        if (ViewModel.SharingText == label) return;
+        ViewModel.SharingText = label;
+        if (bridge is { Healthy: false, Stopping: false }) host.Reveal(false);
+        SyncControls();
+    }
+    string ModeDetail() => options.Mode switch
+    {
+        "meeting" => options.SystemAudio ? "桌面 + 系统声音 + 话筒 · 不开摄像头" : "桌面 + 话筒 · 系统声音已关",
+        "both" or "camera" when !MainViewModel.SupportsSharing => "直接共用时，先在飞书打开摄像头。",
+        "both" or "camera" => "独立录 1080p 请先开启高清共享。直接共用时，先在飞书打开摄像头。",
+        _ => options.SystemAudio ? "桌面 + 系统声音 · 素材仅保存在本机" : "仅桌面 · 系统声音已关"
+    };
+    public async Task ReleaseCameraAsync()
+    {
+        if (Sharing) return;
+        if (!IsRecording && ViewModel.CanSkipCamera && recorder?.CameraTrackRecorder is { CanSkipCamera: true } pending)
+        {
+            ViewModel.CanSkipCamera = false;
+            ViewModel.CameraMessage = "正在释放";
+            pending.SkipCameraStartup();
+            return;
+        }
+        if (!IsRecording || recorder?.CameraTrackRecorder is not { HasActiveVideo: true } camera) return;
+        ViewModel.CameraAvailable = false;
+        ViewModel.CameraImage = null;
+        ViewModel.CameraMessage = "正在释放";
+        try { await camera.ReleaseCameraAsync(); }
+        catch (Exception ex) { ShowError(ex, modal: false); }
+        if (IsRecording && recorder?.CameraTrackRecorder == camera) UpdateCameraState(camera);
+    }
+    void UpdateCameraState(Recorder? camera)
+    {
+        if (camera?.VideoIsolated != true) return;
+        ViewModel.CameraAvailable = false;
+        ViewModel.CameraImage = null;
+        ViewModel.CameraMessage = camera.CameraReleasePending ? "正在释放" : "未录摄像头";
+    }
     async Task TickAsync()
     {
         if (disposed) return;
-        if (!IsRecording && !IsBusy && recorder != null && !recorder.CleanupPending) { recorder = null; SyncControls(); }
+        if (!IsBusy && bridge?.StopCompleted == true)
+        {
+            bridge = null;
+            ViewModel.CameraMessage = IdleCameraMessage;
+            if (ViewModel.Phase == "共享已停止")
+            {
+                ViewModel.Phase = "准备就绪";
+                ViewModel.Detail = ModeDetail();
+                LastError = null;
+            }
+            SyncSharing();
+            UpdatePreviewState();
+        }
+        if (bridge != null && (!IsBusy || IsRecording)) SyncSharing();
+        if (!IsRecording && !IsBusy && recorder != null && !recorder.CleanupPending) { recorder = null; SyncControls(); UpdatePreviewState(); }
         if (!IsBusy && recorder?.CleanupPending != true) await UpdateIdlePreviewAsync();
+        ViewModel.CanSkipCamera = IsBusy && !IsRecording && options.IncludesCamera && recorder?.CameraTrackRecorder?.CanSkipCamera == true;
+        if (ViewModel.CanSkipCamera) ViewModel.Detail = "话筒已启动 · 等待摄像头，可跳过人像";
         if (!IsRecording || recorder == null) return;
         recorder.PreviewEnabled = PreviewWanted;
         ViewModel.Timecode = FormatTimecode(recorder.Seconds);
-        ViewModel.MicLevel = Math.Clamp(recorder.Peak * 100, 0, 100);
-        ViewModel.Detail = options.IncludesCamera ? (recorder.Peak > .001 ? "正在写入本机 · ● 收到话筒声音" : "正在写入本机 · ○ 话筒静音") : !options.SystemAudio ? "正在写入本机 · 系统声音已关闭" : recorder.Peak > .001 ? "正在写入本机 · ● 收到系统声音" : "正在写入本机 · ○ 系统声音静音";
+        UpdateCameraState(recorder.CameraTrackRecorder);
+        ViewModel.MicLevel = Math.Clamp(recorder.MicrophonePeak * 100, 0, 100);
+        bool degraded = recorder.IsDegraded;
+        ViewModel.IsDegraded = degraded;
+        if (degraded)
+        {
+            ViewModel.Phase = "正在录制 · 有提醒";
+            ViewModel.Detail = recorder.CameraReleasedByUser && recorder.CameraTrackRecorder?.HasActiveAudio == true && recorder.ActiveWarning == Recorder.ReleaseNotice
+                ? (recorder.MicrophonePeak > .001 ? "人像已停 · ● 收到话筒声音" : "人像已停 · ○ 话筒静音")
+                : recorder.ActiveWarning ?? "部分轨道已降级，其余轨道继续录制";
+            ViewModel.HasWarning = true;
+        }
+        else
+        {
+            ViewModel.Phase = "正在录制";
+            ViewModel.Detail = options.Mode == "meeting" ? (options.SystemAudio ? "录桌面和系统声 · 话筒另存 WAV" : "仅录桌面和独立话筒 · 系统声已关") : options.IncludesCamera ? (recorder.MicrophonePeak > .001 ? "正在写入本机 · ● 收到话筒声音" : "正在写入本机 · ○ 话筒静音") : !options.SystemAudio ? "正在写入本机 · 系统声音已关闭" : recorder.Peak > .001 ? "正在写入本机 · ● 收到系统声音" : "正在写入本机 · ○ 系统声音静音";
+        }
         UpdatePreviewState();
-        try { recorder.CheckHealth(); }
-        catch (Exception ex) { await StopRecordingAsync(ex.Message); }
+        if (recorder.Completion != null)
+        {
+            await StopRecordingAsync(recorder.Failure, background: true);
+            return;
+        }
         host.TickEdge();
     }
     bool PreviewWanted => !disposed && host.IsVisible && !host.IsMinimized && ViewModel.PreviewVisible && !host.IsDocked;
@@ -90,27 +239,27 @@ internal sealed class RecordingController : IDisposable
     public void SetTestOutput(string directory) { if (IsBusy) throw new InvalidOperationException(); root = directory; }
     public void SetMode(string mode, bool persist = true)
     {
-        if (!CanChangeStealth || mode is not ("camera" or "desktop" or "both")) return;
+        if (!CanChangeStealth || mode is not ("camera" or "desktop" or "both" or "meeting")) return;
         string previous = options.Mode; options.Mode = mode;
         try { if (persist) options.Save(); }
         catch (Exception ex) { options.Mode = previous; ShowError(ex); return; }
         ViewModel.Mode = mode;
         if (ViewModel.Phase is "未检测到摄像头" or "摄像头不可用") ViewModel.Phase = "准备就绪";
-        ViewModel.CameraImage = null; ViewModel.DesktopImage = null; ViewModel.MicLevel = 0; ViewModel.CameraMessage = "等待预览";
+        ViewModel.CameraImage = null; ViewModel.DesktopImage = null; ViewModel.MicLevel = 0; ViewModel.CameraMessage = IdleCameraMessage;
         ViewModel.CameraAvailable = true; ViewModel.Detail = ModeDetail();
-        nextIdlePreviewAttempt = nextDesktopPreviewAttempt = DateTime.MinValue;
+        nextDesktopPreviewAttempt = DateTime.MinValue;
         SyncControls(); UpdatePreviewState(); _ = UpdateIdlePreviewAsync();
     }
     public void TogglePreview()
     {
         ViewModel.PreviewVisible = !ViewModel.PreviewVisible;
-        if (ViewModel.PreviewVisible) nextIdlePreviewAttempt = nextDesktopPreviewAttempt = DateTime.MinValue;
+        if (ViewModel.PreviewVisible) nextDesktopPreviewAttempt = DateTime.MinValue;
         if (recorder != null) recorder.PreviewEnabled = PreviewWanted;
         _ = UpdateIdlePreviewAsync();
     }
     public void VisibilityChanged()
     {
-        if (PreviewWanted) nextIdlePreviewAttempt = nextDesktopPreviewAttempt = DateTime.MinValue;
+        if (PreviewWanted) nextDesktopPreviewAttempt = DateTime.MinValue;
         SyncControls();
         if (recorder != null) recorder.PreviewEnabled = PreviewWanted;
         _ = UpdateIdlePreviewAsync();
@@ -118,15 +267,19 @@ internal sealed class RecordingController : IDisposable
     public void SetSettingsOpen(bool value)
     {
         settingsOpen = value;
-        if (!value) nextIdlePreviewAttempt = nextDesktopPreviewAttempt = DateTime.MinValue;
+        if (!value)
+        {
+            nextDesktopPreviewAttempt = DateTime.MinValue;
+            if (ViewModel.Phase == "准备就绪") ViewModel.Detail = ModeDetail();
+        }
         _ = UpdateIdlePreviewAsync();
     }
     public Task ReleaseIdleForSettingsAsync() => StopIdlePreviewAsync();
     public void DetectDevices()
     {
         if (!CanChangeStealth) return;
-        nextIdlePreviewAttempt = nextDesktopPreviewAttempt = DateTime.MinValue;
-        ViewModel.CameraAvailable = true; ViewModel.CameraMessage = "等待预览";
+        nextDesktopPreviewAttempt = DateTime.MinValue;
+        ViewModel.CameraAvailable = true; ViewModel.CameraMessage = IdleCameraMessage;
         RefreshDevices(); SyncControls(); _ = UpdateIdlePreviewAsync();
     }
     void RefreshDevices()
@@ -176,10 +329,9 @@ internal sealed class RecordingController : IDisposable
     }
     async Task StopIdlePreviewCoreAsync()
     {
-        var camera = idleCamera; var current = idlePreview;
+        var current = idlePreview;
         ClearPreview(camera: true); ClearPreview(camera: false);
-        await Task.WhenAll(camera?.StopAsync() ?? Task.CompletedTask, current?.StopAsync() ?? Task.CompletedTask);
-        idleCamera = null; idlePreview = null; camera?.Dispose(); current?.Dispose();
+        if (current != null) { await current.StopAsync(); current.Dispose(); idlePreview = null; }
     }
     async Task UpdateIdlePreviewAsync()
     {
@@ -187,13 +339,6 @@ internal sealed class RecordingController : IDisposable
         try
         {
             var screen = Screen.AllScreens.FirstOrDefault(x => x.DeviceName == options.ScreenId);
-            bool cameraWanted = PreviewWanted && !IsBusy && !settingsOpen && recorder?.CleanupPending != true && options.IncludesCamera;
-            if (idleCamera != null && (!cameraWanted || idleCameraId != options.CameraId || idleCamera.HasExited))
-            {
-                var old = idleCamera; ClearPreview(camera: true);
-                await old.StopAsync(); idleCamera = null; old.Dispose();
-                if (old.Failure != null) CameraPreviewFailed(old.Failure);
-            }
             bool wanted = PreviewWanted && options.IncludesDesktop && !settingsOpen && !IsBusy && recorder?.CleanupPending != true && screen != null;
             if (idlePreview != null && (!wanted || idleDesktopId != options.ScreenId || idlePreview.Bounds != screen!.Bounds || idlePreview.HasExited)) await StopIdlePreviewCoreAsync();
             // Start desktop independently of camera discovery, including the no-camera case.
@@ -207,27 +352,6 @@ internal sealed class RecordingController : IDisposable
                 idlePreview = new IdlePreview(Tools, screen!.Bounds, bytes => QueueFrame(bytes, false,
                     () => !IsBusy && !settingsOpen && generation == idlePreviewGeneration && screenId == options.ScreenId && options.IncludesDesktop && PreviewWanted));
             }
-            if (cameraWanted && idleCamera == null && DateTime.UtcNow >= nextIdlePreviewAttempt)
-            {
-                try
-                {
-                    nextIdlePreviewAttempt = DateTime.UtcNow.AddSeconds(5);
-                    ClearPreview(camera: true);
-                    int generation = idleCameraGeneration;
-                    string cameraId = options.CameraId;
-                    var device = await CameraDevices.ResolveAsync(Tools, cameraId);
-                    if (!CameraDevices.Fake) CapturePrivacy.Check("webcam");
-                    var format = CameraDevices.ChooseFormat(await CameraDevices.FormatsAsync(Tools, device));
-                    if (!PreviewWanted || IsBusy || settingsOpen || generation != idleCameraGeneration || !options.IncludesCamera || options.CameraId != cameraId) return;
-                    idleCameraId = cameraId;
-                    ViewModel.CameraAvailable = true; ViewModel.CameraMessage = "等待预览"; SyncControls();
-                    if (ViewModel.Phase is "未检测到摄像头" or "摄像头不可用") { ViewModel.Phase = "准备就绪"; ViewModel.Detail = ModeDetail(); }
-                    idleCamera = new IdlePreview(Tools, Rectangle.Empty, bytes => QueueFrame(bytes, true,
-                        () => !IsBusy && !settingsOpen && generation == idleCameraGeneration && cameraId == options.CameraId && options.IncludesCamera && PreviewWanted), device, format);
-                }
-                catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or InvalidOperationException or TimeoutException)
-                { CameraPreviewFailed(ex); }
-            }
         }
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or InvalidOperationException or TimeoutException)
         {
@@ -236,20 +360,12 @@ internal sealed class RecordingController : IDisposable
         }
         finally { idlePreviewGate.Release(); }
     }
-    void CameraPreviewFailed(Exception ex)
-    {
-        ClearPreview(camera: true);
-        ViewModel.CameraAvailable = false; ViewModel.CameraMessage = ex.Message == CameraDevices.NoCamera ? "未检测到摄像头" : ex.Message;
-        ViewModel.Phase = ex.Message == CameraDevices.NoCamera ? "未检测到摄像头" : "摄像头不可用";
-        ViewModel.Detail = ex.Message == CameraDevices.NoCamera ? "连接摄像头后点「重新检测」，或切换到「桌面」" : ex.Message;
-        SyncControls(); UpdatePreviewState();
-    }
     void ClearPreview(bool camera)
     {
         if (camera)
         {
-            idleCameraGeneration++; ViewModel.CameraImage = null; ViewModel.MicLevel = 0;
-            if (ViewModel.CameraAvailable) ViewModel.CameraMessage = "等待预览";
+            ViewModel.CameraImage = null; ViewModel.MicLevel = 0;
+            if (ViewModel.CameraAvailable) ViewModel.CameraMessage = IdleCameraMessage;
         }
         else { idlePreviewGeneration++; ViewModel.DesktopImage = null; }
         UpdatePreviewState();
@@ -282,12 +398,18 @@ internal sealed class RecordingController : IDisposable
         using var input = new MemoryStream(bytes);
         var image = new BitmapImage(); image.BeginInit(); image.CacheOption = BitmapCacheOption.OnLoad; image.StreamSource = input; image.EndInit(); image.Freeze(); return image;
     }
-    void UpdatePreviewState() => ViewModel.PreviewState = options.IncludesCamera && !ViewModel.CameraAvailable ? "摄像头不可用" : ViewModel.HasTimecode && !IsRecording ? "上次录制画面" : (options.IncludesCamera ? ViewModel.CameraImage : ViewModel.DesktopImage) == null ? "等待预览" : "实时画面";
+    void UpdatePreviewState() => ViewModel.PreviewState =
+        options.IncludesCamera && recorder?.CameraReleasedByUser == true && IsRecording ? (recorder.CameraTrackRecorder?.CameraReleasePending == true ? "正在释放摄像头" : "本次人像录制已停") :
+        options.IncludesCamera && !ViewModel.CameraAvailable ? "摄像头不可用" :
+        !IsBusy && Sharing ? "录制时显示预览" :
+        !IsBusy && options.IncludesCamera ? (recorder?.CleanupPending == true ? "设备释放中" : "录制时开启摄像头") :
+        options.Mode == "meeting" ? "摄像头留给会议软件" :
+        (options.IncludesCamera ? ViewModel.CameraImage : ViewModel.DesktopImage) == null ? "等待预览" : "实时画面";
     public async Task StartRecordingAsync()
     {
-        if (IsBusy || IsRecording || recorder?.CleanupPending == true) return;
+        if (IsBusy || IsRecording || recorder?.CleanupPending == true || bridge?.Healthy == false) return;
         if (!StealthInCapture && !Automation && !host.ConfirmVisibleRecording()) return;
-        LastError = null; ViewModel.Timecode = "00:00:00"; ViewModel.HasTimecode = false; ViewModel.IsBusy = true; ViewModel.Phase = "正在准备…"; SyncControls();
+        LastError = null; ViewModel.IsDegraded = false; ViewModel.Timecode = "00:00:00"; ViewModel.HasTimecode = false; ViewModel.IsBusy = true; ViewModel.Phase = "正在准备…"; SyncControls();
         try
         {
             await StopIdlePreviewAsync();
@@ -298,38 +420,40 @@ internal sealed class RecordingController : IDisposable
             var audioDevice = selectedAudio;
             if (options.IncludesDesktop && options.SystemAudio && audioDevice == null) throw new InvalidOperationException("请选择系统声音输出设备");
             SetThreadExecutionState(0x80000001);
-            var current = new Recorder(Tools) { PreviewEnabled = ViewModel.PreviewVisible };
+            var current = new Recorder(Tools) { Bridge = bridge, PreviewEnabled = ViewModel.PreviewVisible };
             recorder = current;
-            void ReceiveRecordingCamera(byte[] bytes) => QueueFrame(bytes, true, () => recorder == current && IsBusy && PreviewWanted && options.IncludesCamera);
+            void ReceiveRecordingCamera(byte[] bytes) => QueueFrame(bytes, true, () => recorder == current && IsRecording && PreviewWanted && options.IncludesCamera && current.CameraTrackRecorder?.HasActiveVideo == true);
             current.CameraPreview = ReceiveRecordingCamera;
             current.Preview = bytes => { if (!options.IncludesDesktop) ReceiveRecordingCamera(bytes); else QueueFrame(bytes, false, () => recorder == current && IsBusy && PreviewWanted); };
-            ViewModel.CameraImage = null; ViewModel.DesktopImage = null;
+            ViewModel.CameraImage = null; ViewModel.DesktopImage = null; ViewModel.CameraAvailable = true; ViewModel.CameraMessage = "等待画面";
             await current.StartAsync(root, screen.Bounds, audioDevice?.Id ?? "", options.Quality, options.SystemAudio, options.OutputProfile, StealthInCapture, options.Mode, options.CameraId, options.MicrophoneId);
             lastFolder = current.Folder; ViewModel.IsRecording = true; ViewModel.HasTimecode = true; host.ResetIdle();
-            ViewModel.Phase = "正在录制"; ViewModel.PreviewState = "等待预览"; SyncControls();
+            ViewModel.Phase = "正在录制"; UpdateCameraState(current.CameraTrackRecorder); SyncControls(); await TickAsync();
         }
         catch (Exception ex)
         {
+            ViewModel.CanSkipCamera = false;
             lastFolder = recorder?.Folder; if (recorder?.CleanupPending != true) recorder = null; ViewModel.IsBusy = false;
-            SetThreadExecutionState(0x80000000); ViewModel.Phase = "素材需要检查"; ShowError(ex); SyncControls();
+            ClearPreview(camera: true); SetThreadExecutionState(0x80000000); ViewModel.Phase = "素材需要检查"; ShowError(ex); SyncControls();
             if (recorder?.CleanupPending == true) ViewModel.Detail = "后台资源尚未释放，暂不可再次录制。可退出后重新打开恢复原素材。";
         }
     }
-    public async Task StopRecordingAsync(string? reason = null)
+    public async Task StopRecordingAsync(string? reason = null, bool background = false)
     {
         if (!IsRecording || recorder == null) return;
-        ViewModel.IsRecording = false; host.Reveal(false); ViewModel.Phase = "正在保存…"; ViewModel.Detail = "正在合成音画，请勿退出或拔盘"; SyncControls();
+        ViewModel.IsRecording = false; ViewModel.IsDegraded = false; host.Reveal(false); ViewModel.Phase = "正在保存…"; ViewModel.Detail = "正在合成音画，请勿退出或拔盘"; SyncControls();
         var current = recorder;
         try
         {
             await current.StopAsync(reason);
             ViewModel.Phase = current.Failure == null ? "录制已保存" : "素材需要检查";
-            ViewModel.Detail = current.Failure ?? (options.Mode == "camera" ? "camera.mp4" : options.Mode == "both" ? "camera.mp4 + desktop.mp4" : "desktop.mp4") + " · 请检查音画后交付";
+            ViewModel.Detail = current.Failure ?? (current.CameraReleasedByUser ? "人像已提前停止 · 话筒另存 WAV" : options.Mode == "camera" ? "camera.mp4" : options.Mode == "both" ? "camera.mp4 + desktop.mp4" : options.Mode == "meeting" ? "desktop.mp4 + microphone.wav" : "desktop.mp4") + " · 请检查音画后交付";
             if (current.Failure != null) LastError = new InvalidOperationException(current.Failure);
         }
-        catch (Exception ex) { ViewModel.Phase = "素材需要检查"; ShowError(ex); }
+        catch (Exception ex) { ViewModel.Phase = "素材需要检查"; ShowError(ex, modal: !background); }
         finally
         {
+            ViewModel.CameraAvailable = true; ClearPreview(camera: true);
             ViewModel.IsBusy = false; if (!current.CleanupPending) recorder = null; SetThreadExecutionState(0x80000000); SyncControls(); UpdatePreviewState();
             if (current.CleanupPending) ViewModel.Detail = "素材需要检查；后台资源尚未释放，暂不可再次录制。可退出后重新打开恢复原素材。";
             _ = UpdateIdlePreviewAsync();
@@ -337,7 +461,7 @@ internal sealed class RecordingController : IDisposable
     }
     void SyncControls()
     {
-        ViewModel.HasWarning = LastError != null || recorder?.CleanupPending == true || (StealthInCapture && !excluded);
+        ViewModel.HasWarning = ViewModel.IsDegraded || LastError != null || recorder?.CleanupPending == true || (StealthInCapture && !excluded);
         ViewModel.CanChange = CanChangeStealth; ViewModel.CanStart = CanStartRecording && (!options.IncludesCamera || ViewModel.CameraMessage != "未检测到摄像头");
         ControlsChanged?.Invoke();
     }
@@ -357,16 +481,35 @@ internal sealed class RecordingController : IDisposable
     }
     public void HandleSystemMessage(int message, IntPtr parameter)
     {
-        if ((message == 0x218 && parameter.ToInt32() == 4 || message == 0x7E) && IsRecording)
-            dispatcher.BeginInvoke(new Action(async () => await StopRecordingAsync("系统睡眠或显示器配置改变，请检查已保留素材")));
+        if (message == 0x218 && parameter.ToInt32() == 4)
+        {
+            if (IsRecording)
+                dispatcher.BeginInvoke(new Action(async () => await StopRecordingAsync("系统即将进入睡眠，已保留并汇总当前录制素材", background: true)));
+            if (bridge != null)
+            {
+                _ = bridge.StopAsync();
+                if (!IsBusy) { ViewModel.Phase = "共享已停止"; ViewModel.Detail = "系统即将休眠，恢复后请重新开启共享"; }
+                SyncSharing();
+            }
+        }
+        else if (message == 0x7E && IsRecording)
+            dispatcher.BeginInvoke(new Action(async () => await HandleDisplayChangeAsync()));
         if ((message == 0x219 || message == 0x7E) && !IsBusy) dispatcher.BeginInvoke(new Action(DetectDevices));
+    }
+    internal async Task HandleDisplayChangeAsync()
+    {
+        if (!IsRecording || recorder == null || !options.IncludesDesktop) return;
+        var screens = Screen.AllScreens.Select(s => (s.DeviceName, s.Bounds));
+        if (!Recorder.ShouldIsolateDesktopForDisplayChange(options.IncludesDesktop, options.ScreenId, recorder.CaptureBounds, screens))
+            return;
+        await recorder.IsolateDesktopVideoAsync("目标显示器已断开或分辨率变化，已暂停桌面画面，其余轨道继续");
     }
     public void OpenMaterialFolder()
     {
         try { string path = lastFolder ?? root; Directory.CreateDirectory(path); Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
         catch (Exception ex) { ShowError(ex); }
     }
-    void ShowError(Exception ex) { host.Reveal(false); LastError = ex; ViewModel.HasWarning = true; ViewModel.Detail = ex.Message; if (!Automation) host.ShowError(ex); }
+    void ShowError(Exception ex, bool modal = true) { host.Reveal(false); LastError = ex; ViewModel.HasWarning = true; ViewModel.Detail = ex.Message; if (modal && !Automation && !IsRecording) host.ShowError(ex); }
     internal void SetRecordingLayoutForTest(bool value)
     {
         ViewModel.IsRecording = value; ViewModel.HasTimecode = value; ViewModel.Timecode = "00:12:34"; ViewModel.Phase = value ? "正在录制" : "准备就绪"; SyncControls();
@@ -378,7 +521,7 @@ internal sealed class RecordingController : IDisposable
     }
     public void Dispose()
     {
-        disposed = true; timer.Stop(); idlePreview?.Dispose(); idleCamera?.Dispose(); idlePreview = idleCamera = null;
+        disposed = true; timer.Stop(); _ = bridge?.StopAsync(); idlePreview?.Dispose(); idlePreview = null;
     }
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
 }

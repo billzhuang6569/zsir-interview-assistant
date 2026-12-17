@@ -8,6 +8,11 @@ internal static class Program
     static void Main(string[] args)
     {
         AppDomain.CurrentDomain.UnhandledException += (_, e) => LogCrash(e.ExceptionObject);
+        if (args.Length == 3 && args[0] == "--check-hd-bridge")
+        {
+            Environment.ExitCode = ResilienceChecks.CheckBridgeAsync(Path.GetFullPath(args[1]), Path.GetFullPath(args[2])).GetAwaiter().GetResult();
+            return;
+        }
         if (args.Length == 1 && args[0] == "--check-settings") {
             if (RecordingOptions.BitRate("standard", 1920, 1080) != 12_000_000 ||
                 RecordingOptions.BitRate("high", 3840, 2160) != 72_000_000 ||
@@ -18,6 +23,18 @@ internal static class Program
             try { RecordingOptions.BitRate("high", 0, 1080); } catch (ArgumentOutOfRangeException) { rejected = true; }
             if (!rejected) throw new Exception("Invalid dimensions accepted");
             SmokeTest.CheckCameraParsers();
+            return;
+        }
+        if (args.Length >= 1 && args[0] is "--check-faults" or "--check-resilience")
+        {
+            string checkTools = Path.Combine(AppContext.BaseDirectory, "tools");
+            string? reportPath = null;
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (args[i] == "--tools" && i + 1 < args.Length) checkTools = args[++i];
+                else if (reportPath == null && !args[i].StartsWith("--", StringComparison.Ordinal)) reportPath = args[i];
+            }
+            Environment.ExitCode = ResilienceChecks.RunAsync(checkTools, reportPath).GetAwaiter().GetResult();
             return;
         }
         using var mutex = new Mutex(true, "Local\\ZSirCapture.Windows", out bool first);

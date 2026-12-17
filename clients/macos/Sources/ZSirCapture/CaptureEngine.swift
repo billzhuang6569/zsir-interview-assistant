@@ -19,7 +19,31 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private let sessionQueue = DispatchQueue(label: "zsir.session")
     private let mediaQueue = DispatchQueue(label: "zsir.media")
     private let captureQueue = DispatchQueue(label: "zsir.capture")
+    private let soundQueue = DispatchQueue(label: "zsir.microphone", qos: .userInitiated)
+    private let systemQueue = DispatchQueue(label: "zsir.systemAudio", qos: .userInitiated)
+    private let desktopQueue = DispatchQueue(label: "zsir.display")
+    private let diskQueue = DispatchQueue(label: "zsir.space", qos: .utility)
+    private var spaceCheckPending = false
+    private var diskWarning: String?
+    private var diskAudioOnly = false
+    private var previewPausedUntil: TimeInterval = 0
+    private var previousDrops = 0
+    private var previousAudioIssues: [String: Int] = [:]
+    private weak var reducedTrack: RecordingTrack?
+    private var lastCameraPTS: CMTime?
+    private(set) var reviewSummary: String?
+    private var pressureSamples = 0
+    private var reducedRate = false
+    private var memoryMonitor: DispatchSourceMemoryPressure?
+    private var memoryPressure = false
+    private var interruptions: [[String: Any]] = []
+    private var desktopInterrupted = false
+    private var lastProgress: TimeInterval = 0
+    private var audioClock: CMClock?
+    private let sealed = RecordingCompletion()
     private let admissionLock = NSLock()
+    // Published under admissionLock only once the common epoch is fixed.
+    private var liveAudio: [Bool: (track: RecordingTrack, clock: CMClock?, epoch: CMTime)] = [:]
     private var admissions: [(sample: CMSampleBuffer, camera: Bool, video: Bool, arrival: CMTime?)] = []
     private var lastCameraVideoArrival: CMTime?
     private var drainScheduled = false
@@ -34,6 +58,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var requestedEnd: CMTime?
     private var admissionOverflowEvents: UInt64 = 0
     private var totalAdmissionOverflowEvents: UInt64 = 0
+    private var rejectedSound = [true: 0, false: 0]
     private var rejectedCameraVideo: UInt64 = 0
     private var rejectedDesktopVideo: UInt64 = 0
     private var heartbeat = ProcessInfo.processInfo.systemUptime
@@ -43,6 +68,16 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         let arrival = video ? CMClockGetTime(CMClockGetHostTimeClock()) : nil
         admissionLock.lock()
         guard admissionOpen else { admissionLock.unlock(); return }
+        if !video, let route = liveAudio[camera] {
+            admissionLock.unlock()
+            do {
+                let normalized = try route.clock.map { try MediaClock.hostSample(sample, from: $0) } ?? sample
+                if let audio = try MediaClock.audioSample(normalized, atOrAfter: route.epoch) {
+                    try route.track.append(audio, isVideo: false)
+                }
+            } catch { route.track.noteAudioLoss(1) }
+            return
+        }
         let limit = video ? 3 : 64
         let matching = admissions.indices.filter { admissions[$0].camera == camera && admissions[$0].video == video }
         if matching.count >= limit, let oldest = matching.first {
@@ -51,7 +86,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 admissions.remove(at: oldest)
                 admissions.append((sample, camera, video, arrival))
                 if camera { rejectedCameraVideo += 1 } else { rejectedDesktopVideo += 1 }
-            }
+            } else { rejectedSound[camera, default: 0] += 1 }
         } else { admissions.append((sample, camera, video, arrival)) }
         let schedule = !drainScheduled
         drainScheduled = true
@@ -63,6 +98,8 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         admissionLock.lock()
         let batch = admissions
         let overflowEvents = admissionOverflowEvents
+        let lost = rejectedSound
+        rejectedSound.removeAll(keepingCapacity: true)
         let cameraRejected = rejectedCameraVideo
         let desktopRejected = rejectedDesktopVideo
         rejectedCameraVideo = 0
@@ -73,27 +110,36 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         heartbeat = ProcessInfo.processInfo.systemUptime
         admissionLock.unlock()
         totalAdmissionOverflowEvents += overflowEvents
+        camera?.noteAudioLoss(lost[true] ?? 0)
+        desktop?.noteAudioLoss(lost[false] ?? 0)
         camera?.noteIngressRejection(cameraRejected)
         desktop?.noteIngressRejection(desktopRejected)
         for (sample, isCamera, video, arrival) in batch {
             if previewOnly { if video { preview(sample, name: isCamera ? "camera" : "desktop") }; continue }
-            if isCamera { recoverCapture(video: video) }
             do {
                 let normalized: CMSampleBuffer
                 if isCamera {
-                    guard let cameraClock else { continue }
-                    normalized = try MediaClock.hostSample(sample, from: cameraClock)
+                    if video && cameraClock == nil { cameraClock = session.synchronizationClock }
+                    if !video && audioClock == nil { installAudioClock(audioSession.synchronizationClock) }
+                    guard let clock = video ? cameraClock : audioClock else { continue }
+                    normalized = try MediaClock.hostSample(sample, from: clock)
                 } else { normalized = sample }
                 if startup != nil {
                     startup?.offer(normalized, source: isCamera ? "camera" : "desktop", video: video)
-                    if startup?.ready == true, !encoderPreparationInProgress { try prepareStartupEncoders() }
+                    if !encoderPreparationInProgress, startup?.ready == true || allowPartialStartup && startup?.hasAnySource == true {
+                        try prepareStartupEncoders(allowPartial: allowPartialStartup)
+                    }
                 } else { write(normalized, to: isCamera ? camera : desktop, video: video, arrival: arrival) }
             } catch {
-                if !firstFrames.isCompleted {
-                    startup = nil
-                    firstFrames.complete(.failure(error))
+                if startup != nil && !encoderPreparationInProgress {
+                    // A malformed packet cannot veto the other selected sources.
+                    recordEvent(isCamera ? "camera" : "desktop", "invalidPacket")
+                    continue
                 }
-                fail(RecordingError.describe(error))
+                if accepting {
+                    if !video { (isCamera ? camera : desktop)?.noteAudioLoss(1) }
+                    else if isCamera { interruptVideo() }
+                } else { fail(RecordingError.describe(error)) }
             }
         }
     }
@@ -109,15 +155,22 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             guard let self else { return }
             self.admissionLock.lock()
             let now = ProcessInfo.processInfo.systemUptime
-            let stalled = now - self.heartbeat > 30 || tracks.contains { now - $0.snapshot.ownerProgressUptime > 30 }
+            let stalled = now - self.heartbeat > 30 && self.admissionOpen
             self.admissionLock.unlock()
-            if stalled {
+            if stalled && !tracks.contains(where: { $0.includesAudio && now - $0.snapshot.audioWriteUptime < 3 }) {
                 watch.cancel()
                 self.publishFailure("媒体处理超过 30 秒无响应，正在保留素材供恢复", writeFailure: true)
             }
         }
         watchdog = watch
         watch.resume()
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: mediaQueue)
+        pressure.setEventHandler { [weak self] in
+            guard let self, let source = self.memoryMonitor else { return }
+            self.memoryPressure = !source.data.contains(.normal)
+        }
+        memoryMonitor = pressure
+        pressure.resume()
     }
     private let session = AVCaptureSession()
     private let audioSession = AVCaptureSession()
@@ -139,6 +192,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var startup: RecordingStartup?
     private let firstFrames = RecordingCompletion()
     private var startupBitRate = 0
+    private var allowPartialStartup = false
     private var encoderPreparationInProgress = false
     private var startupDiagnostics: [String: Any] = [:]
     // Interruption timestamps are owned by mediaQueue. SwiftUI reads the main-actor snapshot.
@@ -150,6 +204,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     var onFailure: ((String) -> Void)?
     var onPreview: ((String, CMSampleBuffer, Date) -> Void)?
     var onStatusChange: ((String, Bool) -> Void)?
+    var onPreviewPaused: ((Bool) -> Void)?
     var onWriteStatus: ((Int, String?) -> Void)?
     private var previewEnabled = true
     private var previewToken: UInt64 = 0
@@ -166,13 +221,13 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var lastPreview: [String: TimeInterval] = [:]
     private var lastHealth: TimeInterval = 0
     private var systemAudio = true
-    private var displaySize: CGSize?
 
     private func releaseResources() {
         for (center, observer) in observers { center.removeObserver(observer) }
         observers.removeAll()
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
+        memoryMonitor?.cancel()
         watchdog?.cancel()
         watchdog = nil
         lease = nil
@@ -184,11 +239,9 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         let center = NotificationCenter.default
         for name in [AVCaptureSession.runtimeErrorNotification, AVCaptureSession.wasInterruptedNotification] {
             let observer = center.addObserver(forName: name, object: session, queue: nil) { [weak self] notification in
-                let recovered = name == AVCaptureSession.runtimeErrorNotification && notification.userInfo?[AVCaptureSessionErrorKey] == nil
                 self?.mediaQueue.async { [weak self] in
                     guard let self else { return }
-                    if recovered { self.recoverCapture(video: true) }
-                    else if self.previewOnly { self.fail("摄像头采集被中断，正在保存已有素材") }
+                    if self.previewOnly { self.fail("摄像头采集被中断，正在保存已有素材") }
                     else { self.interruptVideo() }
                 }
             }
@@ -201,6 +254,19 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             }
             observers.append((center, audioObserver))
         }
+        // Event-driven only. Never poll or take over an in-use meeting device.
+        for source in [session, audioSession] {
+            let ended = center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: source, queue: nil) { [weak self] _ in
+                self?.resumeSelectedInput(source)
+            }
+            observers.append((center, ended))
+        }
+        let plugged = center.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: nil) { [weak self] note in
+            guard let self, let device = note.object as? AVCaptureDevice else { return }
+            self.resumeSelectedInput(self.session, connected: device)
+            self.resumeSelectedInput(self.audioSession, connected: device)
+        }
+        observers.append((center, plugged))
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         let observer = workspaceCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
             self?.mediaQueue.async { [weak self] in self?.fail("系统即将睡眠，正在保存已有素材；唤醒后请检查素材") }
@@ -208,11 +274,48 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         observers.append((workspaceCenter, observer))
     }
 
+    private func installAudioClock(_ clock: CMClock?) {
+        audioClock = clock
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
+        if let clock, let camera, accepting, admissionOpen {
+            liveAudio[true] = (camera, clock, takeEpoch)
+        } else { liveAudio.removeValue(forKey: true) }
+    }
+
+    private func resumeSelectedInput(_ source: AVCaptureSession, connected device: AVCaptureDevice? = nil) {
+        sessionQueue.async { [weak self] in
+            guard let self, self.recordingAdmissionOpen(), !self.previewOnly,
+                  let original = source.inputs.first as? AVCaptureDeviceInput else { return }
+            let video = source === self.session
+            guard AVCaptureDevice.authorizationStatus(for: video ? .video : .audio) == .authorized else { return }
+            if let device {
+                guard device.uniqueID == original.device.uniqueID, device.isConnected else { return }
+                if !original.device.isConnected, let replacement = try? AVCaptureDeviceInput(device: device) {
+                    source.beginConfiguration()
+                    source.removeInput(original)
+                    if source.canAddInput(replacement) { source.addInput(replacement) }
+                    else if source.canAddInput(original) { source.addInput(original) }
+                    source.commitConfiguration()
+                }
+            }
+            guard self.recordingAdmissionOpen(), !source.inputs.isEmpty else { return }
+            if !source.isRunning { source.startRunning() }
+            let clock = source.synchronizationClock
+            self.mediaQueue.async {
+                guard self.recordingAdmissionOpen() else { return }
+                if video { self.cameraClock = clock }
+                else { self.installAudioClock(clock) }
+            }
+        }
+    }
+
     // Called on mediaQueue, which also writes the final report.
     func noteAudioSessionInterruption(_ message: String = "话筒采集被中断") {
         audioSessionInterruptions += 1
         logger.warning("Microphone capture interrupted (\(self.audioSessionInterruptions)): \(message, privacy: .public)")
         guard recordingAdmissionOpen(), captureError == nil, audioInterruptedSince == nil else { return }
+        recordEvent("microphone", "interrupted")
         audioInterruptedSince = ProcessInfo.processInfo.systemUptime
         publishSessionHealth(videoInterruptedSince == nil ? "话筒中断，摄像头仍在录制" : "摄像头和话筒均已中断")
     }
@@ -220,7 +323,10 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private func interruptVideo(since: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard recordingAdmissionOpen(), captureError == nil, videoInterruptedSince == nil else { return }
         videoInterruptedSince = since
-        publishSessionHealth(audioInterruptedSince == nil ? "摄像头中断，话筒仍在保存" : "摄像头和话筒均已中断")
+        recordEvent("camera", "interrupted")
+        let recent = camera.map { ProcessInfo.processInfo.systemUptime - $0.snapshot.audioWriteUptime < 2 } ?? false
+        publishSessionHealth(audioInterruptedSince != nil ? "摄像头和话筒均已中断" :
+            (recent ? "摄像头中断，话筒仍在保存" : "摄像头中断，正在等待恢复"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             self?.mediaQueue.async { [weak self] in self?.expireVideoInterruption(since: since) }
         }
@@ -228,17 +334,25 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     private func expireVideoInterruption(since: TimeInterval) {
         guard videoInterruptedSince == since, recordingAdmissionOpen() else { return }
-        fail("摄像头中断超过 30 秒，正在保存已录制内容")
+        publishSessionHealth("摄像头持续中断，正在保留其余可用素材")
+    }
+
+    private func recordEvent(_ track: String, _ event: String) {
+        guard interruptions.count < 512 else { return }
+        interruptions.append(["track": track, "event": event,
+            "seconds": max(0, ProcessInfo.processInfo.systemUptime - startedUptime)])
     }
 
     private func recoverCapture(video: Bool) {
         guard (video ? videoInterruptedSince : audioInterruptedSince) != nil else { return }
         guard recordingAdmissionOpen(), captureError == nil else { return }
         if video {
+            recordEvent("camera", "resumed")
             videoInterruptedSince = nil
             lastVideoRecoveryUptime = ProcessInfo.processInfo.systemUptime
             publishSessionHealth(audioInterruptedSince == nil ? "摄像头已恢复" : "摄像头已恢复，话筒仍中断")
         } else {
+            recordEvent("microphone", "resumed")
             audioInterruptedSince = nil
             publishSessionHealth(videoInterruptedSince == nil ? "话筒已恢复" : "话筒已恢复，摄像头仍中断")
         }
@@ -353,14 +467,32 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 }
             }
             if mode.includesCamera {
-                try await sessionWork { [self] in session.startRunning() }
+                try await sessionWork { [self] in audioSession.startRunning() }
+                await withCheckedContinuation { continuation in
+                    mediaQueue.async { [self] in installAudioClock(audioSession.synchronizationClock); continuation.resume() }
+                }
+                try await sessionWork { [self] in
+                    if !session.inputs.isEmpty && recordingAdmissionOpen() { session.startRunning() }
+                }
                 await withCheckedContinuation { continuation in
                     mediaQueue.async { [self] in cameraClock = session.synchronizationClock; continuation.resume() }
                 }
-                try await sessionWork { [self] in audioSession.startRunning() }
             }
             guard recordingAdmissionOpen() else { throw RecordingError("录制设备启动已取消") }
-            if let stream { try await stream.startCapture() }
+            if let stream {
+                do { try await stream.startCapture() }
+                catch {
+                    guard mode.includesCamera else { throw error }
+                    mediaQueue.async { [self] in interruptDesktop() }
+                }
+            }
+            mediaQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.recordingAdmissionOpen(), self.startup != nil else { return }
+                self.allowPartialStartup = true
+                guard self.startup?.hasAnySource == true, !self.encoderPreparationInProgress else { return }
+                do { try self.prepareStartupEncoders(allowPartial: true) }
+                catch { self.fail(RecordingError.describe(error)) }
+            }
             recordingDevicesSettled.complete(.success(()))
             try await withCheckedThrowingContinuation { continuation in
                 firstFrames.observe { continuation.resume(with: $0) }
@@ -391,7 +523,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         return admissionOpen && !stopRequested
     }
 
-    private func prepareStartupEncoders() throws {
+    private func prepareStartupEncoders(allowPartial: Bool = false) throws {
         guard recordingAdmissionOpen() else { throw RecordingError("录制启动已取消") }
         guard let startup, let folder else { throw RecordingError("没有待准备的录制会话") }
         encoderPreparationInProgress = true
@@ -403,52 +535,93 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
         let group = DispatchGroup()
         for (source, writer) in activeWriters {
-            guard let sample = startup.latestVideo[source] else { throw RecordingError("所选源尚未提供视频格式") }
+            guard let sample = startup.latestVideo[source] else { continue }
             group.enter()
             writer.prepareVideo(sample) { [self] result in
                 mediaQueue.async {
-                    if case .failure(let error) = result { self.fail(RecordingError.describe(error)) }
+                    if case .failure(let error) = result {
+                        if self.activeWriters.count == 1 && !writer.includesAudio { self.fail(RecordingError.describe(error)) }
+                        else { self.recordEvent(source, "encoderUnavailable") }
+                    }
                     group.leave()
                 }
             }
         }
+        // A slow video encoder may finish preparing after sound has started.
+        // Its serial owner queues begin() behind prepareVideo(), in that order.
+        mediaQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.startup != nil, self.recordingAdmissionOpen() else { return }
+            do {
+                try self.activateStartup(allowPartial: true, preparedBeforeEpoch: false)
+            } catch { self.startup = nil; self.firstFrames.complete(.failure(error)) }
+        }
         group.notify(queue: mediaQueue) { [self] in
             guard self.startup != nil, recordingAdmissionOpen() else { return }
-            do { try activateStartup() }
+            do { try activateStartup(allowPartial: allowPartial) }
             catch { self.startup = nil; firstFrames.complete(.failure(error)) }
         }
     }
 
-    private func activateStartup() throws {
+    private func activateStartup(allowPartial: Bool, preparedBeforeEpoch: Bool = true) throws {
         guard recordingAdmissionOpen() else { throw RecordingError("录制启动已取消") }
         guard let startup else { throw RecordingError("没有待启动的录制会话") }
-        let ready = try startup.activate()
+        let ready = try startup.activate(allowPartial: allowPartial)
         let epoch = ready.epoch
         takeEpoch = epoch
         lastCameraVideoArrival = nil
         startupDiagnostics = ready.diagnostics
         startupDiagnostics["sourceEpochToAdmissionSeconds"] = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), epoch).seconds
         self.startup = nil
-        startupDiagnostics["encoderPreparationBeforeEpoch"] = true
+        startupDiagnostics["encoderPreparationBeforeEpoch"] = preparedBeforeEpoch
         for (source, writer) in activeWriters {
-            guard let first = ready.video[source] else { throw RecordingError("所选源缺少首帧") }
+            let first = ready.video[source]
             writer.begin(at: epoch, firstVideo: first, audio: ready.audio[source] ?? [])
         }
         accepting = true
+        // Switch at a FIFO barrier. Drain packets admitted during encoder preparation
+        // before allowing the audio callbacks to bypass the shared video coordinator.
+        admissionLock.lock()
+        let pending = admissions.filter { !$0.video }
+        admissions.removeAll { !$0.video }
+        for packet in pending {
+            guard let track = packet.camera ? camera : desktop else { continue }
+            do {
+                let sample: CMSampleBuffer
+                if packet.camera {
+                    guard let audioClock else { track.noteAudioLoss(); continue }
+                    sample = try MediaClock.hostSample(packet.sample, from: audioClock)
+                } else { sample = packet.sample }
+                if let audio = try MediaClock.audioSample(sample, atOrAfter: epoch) {
+                    try track.append(audio, isVideo: false)
+                }
+            } catch { track.noteAudioLoss() }
+        }
+        if let camera, let audioClock { liveAudio[true] = (camera, audioClock, epoch) }
+        if let desktop, desktop.includesAudio { liveAudio[false] = (desktop, nil, epoch) }
+        admissionLock.unlock()
         startWatchdog()
         startedAt = Date()
         startedUptime = ProcessInfo.processInfo.systemUptime
+        lastProgress = startedUptime
+        if mode.includesCamera && ready.video["camera"] == nil { interruptVideo() }
+        if mode.includesDesktop && ready.video["desktop"] == nil { interruptDesktop() }
         let watch = DispatchSource.makeTimerSource(queue: mediaQueue)
         watch.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333), leeway: .milliseconds(2))
         watch.setEventHandler { [weak self] in
             guard let self, self.accepting else { return }
-            do {
-                let now = CMClockGetTime(CMClockGetHostTimeClock())
-                self.admissionLock.lock()
-                let boundary = self.requestedEnd
-                self.admissionLock.unlock()
-                for (_, writer) in self.activeWriters { try writer.advance(to: boundary ?? now, exclusive: boundary != nil) }
-            } catch { self.fail(RecordingError.describe(error)) }
+            let tick = CMClockGetTime(CMClockGetHostTimeClock())
+            self.admissionLock.lock()
+            let boundary = self.requestedEnd
+            self.admissionLock.unlock()
+            for (name, writer) in self.activeWriters {
+                if self.diskAudioOnly { continue }
+                if name == "desktop" && self.desktopInterrupted { continue }
+                if name == "camera", let since = self.videoInterruptedSince,
+                   ProcessInfo.processInfo.systemUptime - since > 0.5,
+                   self.lastCameraVideoArrival.map({ CMTimeSubtract(tick, $0).seconds > 0.5 }) ?? true { continue }
+                // A terminal video error remains in the track snapshot. Sound has its own writer.
+                try? writer.advance(to: boundary ?? tick, exclusive: boundary != nil)
+            }
             let now = ProcessInfo.processInfo.systemUptime
             self.admissionLock.lock()
             self.heartbeat = now
@@ -476,48 +649,39 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         guard previewOnly || audioDevice != nil else { throw RecordingError("所选话筒不可用") }
         devices["camera"] = videoDevice.localizedName
         devices["microphone"] = audioDevice?.localizedName ?? "none"
-        try await sessionWork { [self] in
-            session.beginConfiguration()
-            defer { session.commitConfiguration() }
-            for input in session.inputs { session.removeInput(input) }
-            for output in session.outputs { session.removeOutput(output) }
-            if !previewOnly {
-                if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
-                else { session.sessionPreset = .high }
-            }
-            let input = try AVCaptureDeviceInput(device: videoDevice)
-            guard session.canAddInput(input) else { throw RecordingError("设备不可用：\(videoDevice.localizedName)") }
-            session.addInput(input)
-            if !previewOnly, videoDevice.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }) {
-                try videoDevice.lockForConfiguration()
-                videoDevice.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
-                videoDevice.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
-                videoDevice.unlockForConfiguration()
-            }
-            let dimensions = CMVideoFormatDescriptionGetDimensions(videoDevice.activeFormat.formatDescription)
-            devices["cameraFormat"] = ["width": Int(dimensions.width), "height": Int(dimensions.height),
-                "minimumFrameSeconds": videoDevice.activeVideoMinFrameDuration.seconds,
-                "maximumFrameSeconds": videoDevice.activeVideoMaxFrameDuration.seconds]
-            let video = AVCaptureVideoDataOutput()
-            video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
-            video.alwaysDiscardsLateVideoFrames = true
-            video.setSampleBufferDelegate(self, queue: captureQueue)
-            guard session.canAddOutput(video) else { throw RecordingError("无法创建摄像头输出") }
-            session.addOutput(video)
-        }
-        if previewOnly {
+        do {
             try await sessionWork { [self] in
-                guard let video = session.outputs.compactMap({ $0 as? AVCaptureVideoDataOutput }).first else { return }
-                let source = CMVideoFormatDescriptionGetDimensions(videoDevice.activeFormat.formatDescription)
-                let size = try Self.idlePreviewDimensions(width: Int(source.width), height: Int(source.height))
+                session.beginConfiguration()
+                defer { session.commitConfiguration() }
+                for input in session.inputs { session.removeInput(input) }
+                for output in session.outputs { session.removeOutput(output) }
+                // Use the system-negotiated format. Cadence and scaling belong to our output.
+                let input = try AVCaptureDeviceInput(device: videoDevice)
+                guard session.canAddInput(input) else { throw RecordingError("设备不可用：\(videoDevice.localizedName)") }
+                session.addInput(input)
+                let dimensions = CMVideoFormatDescriptionGetDimensions(videoDevice.activeFormat.formatDescription)
+                devices["cameraFormat"] = ["width": Int(dimensions.width), "height": Int(dimensions.height),
+                    "minimumFrameSeconds": videoDevice.activeVideoMinFrameDuration.seconds,
+                    "maximumFrameSeconds": videoDevice.activeVideoMaxFrameDuration.seconds]
+                let video = AVCaptureVideoDataOutput()
+                video.alwaysDiscardsLateVideoFrames = true
+                video.setSampleBufferDelegate(self, queue: captureQueue)
+                guard session.canAddOutput(video) else { throw RecordingError("无法创建摄像头输出") }
+                session.addOutput(video)
+                let source = dimensions
+                let size = previewOnly ? try Self.idlePreviewDimensions(width: Int(source.width), height: Int(source.height))
+                    : try RecordingProfile.balanced.dimensions(width: Int(source.width), height: Int(source.height))
                 video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                     kCVPixelBufferWidthKey as String: size.width, kCVPixelBufferHeightKey as String: size.height]
-                // Limit this output connection, not the camera shared with a meeting app.
-                if let connection = video.connection(with: .video), connection.isVideoMinFrameDurationSupported {
-                    connection.videoMinFrameDuration = CMTime(value: 1, timescale: 10)
-                }
             }
-        } else if let audioDevice {
+        } catch {
+            guard !previewOnly else { throw error }
+            devices["cameraSetupError"] = RecordingError.describe(error)
+            try await sessionWork { [self] in
+                for input in session.inputs { session.removeInput(input) }
+            }
+        }
+        if !previewOnly, let audioDevice {
             try await sessionWork { [self] in
                 audioSession.beginConfiguration()
                 defer { audioSession.commitConfiguration() }
@@ -531,7 +695,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 guard audioSession.canAddInput(input) else { throw RecordingError("设备不可用：\(audioDevice.localizedName)") }
                 audioSession.addInput(input)
                 let audio = AVCaptureAudioDataOutput()
-                audio.setSampleBufferDelegate(self, queue: captureQueue)
+                audio.setSampleBufferDelegate(self, queue: soundQueue)
                 guard audioSession.canAddOutput(audio) else { throw RecordingError("无法创建话筒输出") }
                 audioSession.addOutput(audio)
             }
@@ -543,7 +707,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         session.stopRunning()
     }
 
-    private static func idlePreviewDimensions(width: Int, height: Int) throws -> (width: Int, height: Int) {
+    static func idlePreviewDimensions(width: Int, height: Int) throws -> (width: Int, height: Int) {
         let bounded = try RecordingProfile.balanced.dimensions(width: width, height: height)
         let scale = min(1, 640 / Double(max(bounded.width, bounded.height)))
         return (max(2, Int(Double(bounded.width) * scale) / 2 * 2), max(2, Int(Double(bounded.height) * scale) / 2 * 2))
@@ -575,7 +739,6 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         configuration.width = dimensions.width
         configuration.height = dimensions.height
         let desktopBitRate = try quality.desktopBitRate(width: configuration.width, height: configuration.height)
-        displaySize = CGSize(width: CGDisplayPixelsWide(display.displayID), height: CGDisplayPixelsHigh(display.displayID))
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: previewOnly ? 10 : 30)
         configuration.queueDepth = 3
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -586,8 +749,8 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             configuration.channelCount = 2
         }
         let screenStream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        try screenStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-        if #available(macOS 13, *), systemAudio { try screenStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: captureQueue) }
+        try screenStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: desktopQueue)
+        if #available(macOS 13, *), systemAudio { try screenStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: systemQueue) }
         stream = screenStream
         return desktopBitRate
     }
@@ -621,72 +784,125 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         publishFailure(message, writeFailure: writeFailure)
     }
 
+    private func interruptDesktop() {
+        guard !desktopInterrupted else { return }
+        desktopInterrupted = true
+        recordEvent("desktop", "interrupted")
+    }
+
     private func healthCheck() {
         guard accepting, let folder else { return }
-        let writers = activeWriters
-        if mode.includesDesktop, let id = devices["displayID"] as? UInt32, let size = displaySize,
-           CGDisplayIsActive(id) == 0 || size != CGSize(width: CGDisplayPixelsWide(id), height: CGDisplayPixelsHigh(id)) {
-            fail("录制目标屏幕已断开或尺寸变化，正在保存已有素材"); return
-        }
+        if mode.includesDesktop, let id = devices["displayID"] as? UInt32,
+           CGDisplayIsActive(id) == 0 { interruptDesktop() }
         let now = ProcessInfo.processInfo.systemUptime
         let seconds = now - startedUptime
-        if mode.includesCamera, videoInterruptedSince == nil {
-            let timeWithoutFrame = lastCameraVideoArrival.map {
-                CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), $0).seconds
-            } ?? seconds
-            if timeWithoutFrame > 8, now - (lastVideoRecoveryUptime ?? startedUptime) > 8 { interruptVideo() }
-        }
-        var ready = !writers.isEmpty
-        var droppedVideo = 0
-        var stalledWrites: [String] = []
-        for (name, writer) in writers {
-            let snapshot = writer.snapshot
-            let source = name == "camera" ? "摄像头机位" : "桌面机位"
-            if let error = snapshot.error {
-                fail(error, writeFailure: true)
-                return
+        let cameraIdle = lastCameraVideoArrival.map {
+            CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), $0).seconds
+        } ?? seconds
+        var dropped = 0, progressing = false
+        var warnings: [String] = []
+        for (name, writer) in activeWriters {
+            let snap = writer.snapshot
+            let isCamera = name == "camera"
+            let source = isCamera ? "摄像头" : "桌面"
+            let sound = isCamera ? "话筒" : "系统声音"
+            let write = snap.diagnostics.writerLastSuccessfulWriteUptime
+            let videoLive = !diskAudioOnly && snap.error == nil && snap.videoSamples > 0 && now - write < 3
+                && (isCamera ? cameraIdle < 2 : !desktopInterrupted)
+            let audioLive = writer.includesAudio && snap.audioError == nil && snap.audioSamples > 0 && now - snap.audioWriteUptime < 3
+            progressing = progressing || videoLive || audioLive
+            if isCamera {
+                if videoLive, let arrival = lastCameraVideoArrival,
+                   arrival.seconds > (videoInterruptedSince ?? 0), write > (videoInterruptedSince ?? 0) {
+                    recoverCapture(video: true)
+                } else if !videoLive && seconds > 2 { interruptVideo() }
+                if audioLive && snap.audioWriteUptime > (audioInterruptedSince ?? 0) { recoverCapture(video: false) }
+                else if seconds > 3, audioInterruptedSince == nil { noteAudioSessionInterruption("话筒没有写入进展") }
             }
-            ready = ready && snapshot.videoSamples > 0 && (!writer.includesAudio || snapshot.audioSamples > 0)
-            droppedVideo += snapshot.droppedVideo
-            let lastWrite = snapshot.diagnostics.writerLastSuccessfulWriteUptime
-            if now - max(startedUptime, lastWrite) > 3 {
-                let lastWriteText = lastWrite > 0 ? "最后写入在 \(Int(now - lastWrite)) 秒前" : "尚未写入"
-                stalledWrites.append("\(source)写盘停滞（\(lastWriteText)）")
+            if let error = snap.error { warnings.append("\(source)写入失败：\(error)") }
+            else if !videoLive && seconds > 3 { warnings.append("\(source)画面中断") }
+            if let error = snap.audioError { warnings.append("\(sound)写入失败：\(error)") }
+            else if writer.includesAudio && !audioLive && seconds > 3 { warnings.append("\(sound)没有写入进展") }
+            else if snap.droppedAudio + snap.audioGapCount > previousAudioIssues[name, default: 0] { warnings.append("\(sound)存在缺口，请检查") }
+            previousAudioIssues[name] = snap.droppedAudio + snap.audioGapCount
+            dropped += snap.droppedVideo
+            if snap.ingressQueueDepth >= 3 || snap.diagnostics.consecutiveRepeatedFrames > 15 && isCamera {
+                previewPausedUntil = now + 30
             }
         }
-        let status = "正在写入本机 · 丢帧 \(droppedVideo)"
-        let stallMessage = stalledWrites.isEmpty ? nil : stalledWrites.joined(separator: " · ")
-        DispatchQueue.main.async { [weak self] in
-            self?.onWriteStatus?(droppedVideo, stallMessage)
-            self?.onUpdate?(status, ready, seconds)
-        }
-        if seconds > 12, let desktop, desktop.videoSamples == 0 || (desktop.includesAudio && desktop.audioSamples == 0) {
-            fail("12 秒内未收到所选机位的画面或所选屏幕的系统声音；请检查设备权限和所选设备后重试")
+        if progressing { lastProgress = now }
+        if now - lastProgress > 30 {
+            fail("所有已选轨道持续 30 秒无有效数据，正在保留已有素材", writeFailure: true)
             return
         }
-        if seconds > 12, let desktop, desktop.includesAudio, seconds - desktop.lastAudioSeconds > 8 {
-            fail("desktop 音频超过 8 秒没有新数据，正在保留已有素材")
-            return
-        }
-        do {
-            guard let free = try folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage else {
-                throw RecordingError("无法检查剩余磁盘空间")
+        let thermal = ProcessInfo.processInfo.thermalState
+        let pressured = memoryPressure || thermal == .serious || thermal == .critical || dropped - previousDrops >= 3
+        pressureSamples = pressured ? min(3, pressureSamples + 1) : 0
+        if pressured { previewPausedUntil = now + 30 }
+        let target = desktopInterrupted || desktop?.snapshot.error != nil ? camera : (desktop ?? camera)
+        let shouldReduce = pressureSamples >= 3 || thermal == .critical || (reducedRate && now < previewPausedUntil)
+        let next = shouldReduce && !diskAudioOnly ? target : nil
+        if reducedTrack !== next {
+            if let previous = reducedTrack {
+                previous.setReducedRate(false)
+                recordEvent(previous === camera ? "camera" : "desktop", "rate30")
             }
-            if free < 2_000_000_000 { fail("剩余空间不足 2 GB，已停止录制并保留素材", writeFailure: true) }
-        } catch {
-            fail("无法检查输出磁盘：\(RecordingError.describe(error))", writeFailure: true)
+            if let next {
+                next.setReducedRate(true)
+                recordEvent(next === camera ? "camera" : "desktop", "rate15")
+            }
+            reducedTrack = next
+            reducedRate = next != nil
+        }
+        previousDrops = dropped
+        if let diskWarning { warnings.append(diskWarning) }
+        if diskAudioOnly { warnings.append("空间紧张，已停止视频，仅保存声音") }
+        let status = reducedRate ? "已降至 15 fps，声音优先" : now < previewPausedUntil ? "电脑繁忙，已暂停预览" : "正在写入本机 · 丢帧 \(dropped)"
+        let warning = warnings.isEmpty ? nil : warnings.joined(separator: " · ")
+        let paused = now < previewPausedUntil
+        DispatchQueue.main.async { [weak self, dropped, progressing] in
+            self?.onPreviewPaused?(paused)
+            self?.onWriteStatus?(dropped, warning)
+            self?.onUpdate?(status, progressing, seconds)
+        }
+        guard !spaceCheckPending else { return }
+        spaceCheckPending = true
+        let canPreserveSound = activeWriters.contains {
+            let status = $0.1.snapshot
+            return $0.1.includesAudio && status.audioError == nil && status.audioSamples > 0 && now - status.audioWriteUptime < 3
+        }
+        diskQueue.async { [weak self] in
+            let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+            self?.mediaQueue.async { [weak self] in
+                guard let self, self.accepting else { return }
+                self.spaceCheckPending = false
+                guard let free else { self.diskWarning = "无法查询剩余空间，正在重试"; return }
+                self.diskWarning = free < 5_000_000_000 ? "空间不足 5 GB，合流可能需要稍后恢复" : nil
+                if free < 512_000_000 || free < 2_000_000_000 && !canPreserveSound && !self.diskAudioOnly {
+                    self.fail("剩余空间已到安全底线，正在封存素材", writeFailure: true)
+                } else if free < 2_000_000_000 && !self.diskAudioOnly {
+                    self.diskAudioOnly = true
+                    self.recordEvent("video", "lowSpaceAudioOnly")
+                }
+            }
         }
     }
 
     private func write(_ sample: CMSampleBuffer, to writer: RecordingTrack?, video: Bool, arrival: CMTime?) {
-        guard accepting, let writer else { return }
+        guard accepting, let writer, !(video && diskAudioOnly) else { return }
         admissionLock.lock()
         let boundary = requestedEnd
         admissionLock.unlock()
         if let boundary, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), boundary) >= 0 { return }
         do {
             let admitted: CMSampleBuffer
-            if video { admitted = sample }
+            if video {
+                if writer === desktop && desktopInterrupted {
+                    desktopInterrupted = false
+                    recordEvent("desktop", "resumed")
+                }
+                admitted = sample
+            }
             else {
                 guard let cropped = try MediaClock.audioSample(sample, atOrAfter: takeEpoch) else { return }
                 admitted = cropped
@@ -711,7 +927,11 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 preview(sample, name: writer === camera ? "camera" : "desktop")
             }
         }
-        catch { fail(RecordingError.describe(error)) }
+        catch {
+            if !video { writer.noteAudioLoss(1) }
+            else if writer === camera { interruptVideo() }
+            else { interruptDesktop() }
+        }
     }
 
     private func preview(_ sample: CMSampleBuffer, name: String) {
@@ -721,7 +941,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         let token = previewToken
         admissionLock.unlock()
         guard enabled else { return }
-        guard now - (lastPreview[name] ?? 0) >= 0.1, !previewPending.contains(name) else {
+        guard now >= previewPausedUntil, now - (lastPreview[name] ?? 0) >= 0.1, !previewPending.contains(name) else {
             (name == "camera" ? camera : desktop)?.notePreviewDrop()
             return
         }
@@ -739,7 +959,25 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        offer(sampleBuffer, camera: true, video: output is AVCaptureVideoDataOutput)
+        let video = output is AVCaptureVideoDataOutput
+        if video {
+            // Throttle only this application's callbacks, never the shared device.
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let interval = 1.0 / (previewOnly ? 10.0 : 30.0)
+            if let previous = lastCameraPTS {
+                let elapsed = CMTimeSubtract(pts, previous).seconds
+                if elapsed > 0 && elapsed < interval * 0.90 { return }
+            }
+            lastCameraPTS = pts
+        }
+        offer(sampleBuffer, camera: true, video: video)
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard output is AVCaptureVideoDataOutput else { return }
+        admissionLock.lock()
+        if admissionOpen { rejectedCameraVideo += 1 }
+        admissionLock.unlock()
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -754,7 +992,11 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        mediaQueue.async { [weak self] in self?.fail("屏幕采集停止：\(RecordingError.describe(error))") }
+        mediaQueue.async { [weak self] in
+            guard let self, self.recordingAdmissionOpen() else { return }
+            if self.accepting || self.mode.includesCamera && self.startup != nil { self.interruptDesktop() }
+            else { self.fail("屏幕采集停止：\(RecordingError.describe(error))") }
+        }
     }
 
     private func markPreviewStartup() {
@@ -836,6 +1078,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 catch { cleanupGate.complete(.failure(error)); stopGate.complete(.failure(error)) }
             }
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15) { [self] in
+                guard !sealed.isCompleted else { return }
                 let error = RecordingError("停止超过 15 秒，素材需要检查；后台仍在清理设备，请勿开始新录制，必要时退出后恢复副本")
                 if stopGate.complete(.failure(error)), let take {
                     // A separate atomic marker cannot overwrite the eventual detailed report.
@@ -901,23 +1144,41 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 endTime = boundary
                 timer?.cancel()
                 timer = nil
+                memoryMonitor?.cancel()
+                memoryMonitor = nil
                 continuation.resume()
             }
         }
         let stopIssue = await sourceStop.value
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            soundQueue.async { [self] in systemQueue.async { c.resume() } }
+        }
         stream = nil
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             mediaQueue.async { [self] in
+                admissionLock.lock(); liveAudio.removeAll(); admissionLock.unlock()
                 let writers = activeWriters
                 guard let folder, !writers.isEmpty else {
                     continuation.resume(throwing: RecordingError("没有活动录制"))
                     return
                 }
                 let group = DispatchGroup()
+                let sealing = DispatchGroup()
                 let issues = MediaIssues(queue: mediaQueue, values: [captureError, stopIssue].compactMap { $0 })
                 for (name, writer) in writers {
                     group.enter()
-                    writer.finish(at: endTime) { result in
+                    sealing.enter()
+                    let seal = RecordingCompletion()
+                    seal.observe { _ in sealing.leave() }
+                    let snapshot = writer.snapshot
+                    // Do not extend a stopped camera or a space-limited movie with
+                    // a stale last frame. Independent sound still runs to endTime.
+                    let videoStopped = diskAudioOnly || (name == "camera" ? videoInterruptedSince != nil : desktopInterrupted)
+                    let videoEnd = videoStopped && snapshot.videoSamples > 0 && takeEpoch.isNumeric
+                        ? CMTimeAdd(takeEpoch, CMTime(seconds: snapshot.lastVideoSeconds + 1.0 / 30, preferredTimescale: 30))
+                        : endTime
+                    writer.finish(at: videoEnd, beforeExport: { seal.complete(.success(())) }) { result in
+                        seal.complete(.success(()))
                         writer.whenClosed {
                             self.mediaQueue.async {
                                 if writer.videoSamples == 0 || (writer.includesAudio && writer.audioSamples == 0) {
@@ -929,14 +1190,33 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                         }
                     }
                 }
+                sealing.notify(queue: mediaQueue) { [self] in
+                    sealed.complete(.success(()))
+                    // Bound the user-visible wait even if the OS never calls the
+                    // export completion. The task retains its lease until it does.
+                    let seconds = max(0, ProcessInfo.processInfo.systemUptime - startedUptime)
+                    let megabits = writers.reduce(0.0) { $0 + Double($1.1.videoBitRate) / 1_000_000 + 0.2 }
+                    let limit = 180 + seconds * megabits / 32
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + limit) { [weak self] in
+                        self?.stopGate.complete(.failure(RecordingError("合流超时，原轨已保存，后台完成清理后可恢复副本")))
+                    }
+                }
                 group.notify(queue: mediaQueue) { [self] in
                     if let timeout = stopGate.failureDescription { issues.append(timeout) }
+                    let warnings = writers.compactMap { name, writer -> String? in
+                        let s = writer.snapshot
+                        if s.droppedAudio > 0 || s.audioGapCount > 0 { return "\(name) 声音有缺口" }
+                        if s.diagnostics.lateFrames > 0 || s.droppedVideo > 0 { return "\(name) 有跳帧" }
+                        return nil
+                    }
                     let report: [String: Any] = [
-                        "state": issues.values.isEmpty ? "finalized_unverified" : "needs_review",
+                        "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development",
+                        "events": interruptions, "warnings": warnings, "finalized": issues.values.isEmpty,
+                        "state": issues.values.isEmpty && warnings.isEmpty && interruptions.isEmpty ? "finalized_unverified" : "needs_review",
                         "devices": devices, "mode": mode.rawValue, "stealthInCapture": stealthInCapture, "errors": issues.values,
                         "audioSources": Dictionary(uniqueKeysWithValues: writers.map { ($0.0, $0.1.includesAudio ? ($0.0 == "camera" ? "microphone" : "system") : "none") }), "startup": startupDiagnostics,
                         "profile": profile.rawValue, "quality": quality.rawValue, "qualityVersion": 1, "systemAudio": systemAudio,
-                        "durationSeconds": Date().timeIntervalSince(startedAt),
+                        "durationSeconds": takeEpoch.isNumeric ? CMTimeSubtract(endTime, takeEpoch).seconds : 0,
                         "admissionOverflowEvents": totalAdmissionOverflowEvents,
                         "audioSessionInterruptions": audioSessionInterruptions,
                         "tracks": Dictionary(uniqueKeysWithValues: writers.map { ($0.0, self.metrics($0.1)) }),
@@ -944,6 +1224,10 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                     ]
                     do { try TakeFiles.writeReport(report, in: folder) }
                     catch { issues.append("检查报告保存失败：\(RecordingError.describe(error))") }
+                    if !warnings.isEmpty || !interruptions.isEmpty {
+                        let detail = warnings.isEmpty ? "采集中断过，请检查对应时间段" : warnings.joined(separator: " · ")
+                        self.reviewSummary = detail
+                    }
                     self.camera = nil
                     self.desktop = nil
                     if issues.values.isEmpty { continuation.resume() }
@@ -989,7 +1273,7 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             engine.interruptVideo(since: since + 1)
         }
         guard interrupted, engine.sessionHealth == .videoInterrupted(since: since),
-              messages == ["摄像头中断，话筒仍在保存"], failure == nil else {
+              messages == ["摄像头中断，正在等待恢复"], failure == nil else {
             throw RecordingError("Video interruption did not preserve recording or the first interruption time")
         }
 
@@ -1006,9 +1290,9 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             engine.expireVideoInterruption(since: since)
             engine.expireVideoInterruption(since: since + 2)
         }
-        guard !expired, engine.sessionHealth == .stopping,
-              failure == "摄像头中断超过 30 秒，正在保存已录制内容" else {
-            throw RecordingError("Sustained video interruption did not stop the session")
+        guard expired, engine.sessionHealth == .videoInterrupted(since: since + 2),
+              failure == nil, messages.last == "摄像头持续中断，正在保留其余可用素材" else {
+            throw RecordingError("A single interrupted camera stopped the session")
         }
     }
 
@@ -1147,6 +1431,9 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private func metrics(_ writer: RecordingTrack) -> [String: Any] {
         let diagnostics = writer.diagnostics
         return ["videoSamples": writer.videoSamples, "audioSamples": writer.audioSamples,
+         "audioGaps": writer.snapshot.audioGaps, "audioGapCount": writer.snapshot.audioGapCount,
+         "audioLastWriteUptime": writer.snapshot.audioWriteUptime,
+         "insertedAudioFrames": writer.snapshot.insertedAudioFrames, "trimmedAudioFrames": writer.snapshot.trimmedAudioFrames,
          "droppedVideo": writer.droppedVideo, "droppedAudio": writer.droppedAudio,
          "diagnostics": ["capturedFrames": diagnostics.capturedFrames,
             "scheduledFrames": diagnostics.scheduledFrames, "writtenFrames": diagnostics.writtenFrames,

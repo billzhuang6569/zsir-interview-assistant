@@ -20,7 +20,6 @@ final class SettingsCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     defer { session.commitConfiguration() }
                     for input in session.inputs { session.removeInput(input) }
                     for output in session.outputs { session.removeOutput(output) }
-                    session.sessionPreset = .medium
                     guard let camera = selection.cameraID.isEmpty ? AVCaptureDevice.default(for: .video) : AVCaptureDevice(uniqueID: selection.cameraID),
                           let mic = selection.microphoneID.isEmpty ? AVCaptureDevice.default(for: .audio) : AVCaptureDevice(uniqueID: selection.microphoneID) else { throw RecordingError("所选摄像头或麦克风已断开") }
                     for device in [camera, mic] {
@@ -33,6 +32,10 @@ final class SettingsCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     let audio = AVCaptureAudioDataOutput(); audio.setSampleBufferDelegate(self, queue: queue)
                     guard session.canAddOutput(video), session.canAddOutput(audio) else { throw RecordingError("无法创建设置预览") }
                     session.addOutput(video); session.addOutput(audio)
+                    let source = CMVideoFormatDescriptionGetDimensions(camera.activeFormat.formatDescription)
+                    let size = try CaptureEngine.idlePreviewDimensions(width: Int(source.width), height: Int(source.height))
+                    video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                        kCVPixelBufferWidthKey as String: size.width, kCVPixelBufferHeightKey as String: size.height]
                     c.resume()
                 } catch { c.resume(throwing: error) }
             }

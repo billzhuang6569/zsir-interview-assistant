@@ -7,6 +7,7 @@ import AVFoundation
 final class CaptureModel: ObservableObject {
     @Published var phase = "准备就绪"
     @Published var detail = ""
+    @Published private(set) var previewPaused = false
     @Published var busy = false
     @Published var requiresRestart = false
     @Published var canStop = false
@@ -575,6 +576,11 @@ final class CaptureModel: ObservableObject {
             let feed = name == "camera" ? self.cameraPreview : self.desktopPreview
             feed.frame = (sample, capturedAt)
         }
+        previewPaused = false
+        recorder.onPreviewPaused = { [weak self] paused in
+            guard let self, self.generation == currentGeneration, self.canStop else { return }
+            if self.previewPaused != paused { self.previewPaused = paused }
+        }
         recorder.onUpdate = { [weak self] status, ready, seconds in
             guard let self, self.generation == currentGeneration, self.canStop else { return }
             self.phase = ready ? "正在录制" : "等待录制数据…"
@@ -631,6 +637,7 @@ final class CaptureModel: ObservableObject {
     func stop() {
         guard canStop, let recorder = engine else { return }
         canStop = false
+        previewPaused = false
         if !captureFailed && error == nil {
             statusMessage = ""
             writeStall = nil
@@ -641,9 +648,10 @@ final class CaptureModel: ObservableObject {
         Task {
             do {
                 try await recorder.stop()
+                if let review = recorder.reviewSummary { statusMessage = review }
                 exportStatus = .complete
-                phase = self.error == nil ? "录制已保存" : "素材需要检查"
-                detail = self.error == nil ? "已保存到本机 · 请检查音画后交付" : "录制曾发生异常，现有素材已保留"
+                phase = self.error == nil && statusMessage.isEmpty ? "录制已保存" : "素材需要检查"
+                detail = self.error == nil && statusMessage.isEmpty ? "已保存到本机 · 请检查音画后交付" : "录制曾发生异常，现有素材已保留"
             } catch {
                 exportStatus = .failed
                 phase = "素材需要检查"

@@ -70,7 +70,9 @@ internal static class CameraDevices
         if (Fake) return [new("zsir-fake-camera", "测试摄像头")];
         try {
             var devices = await DeviceInformation.FindAllAsync(DeviceClass.VideoCapture).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-            return devices.Select(d => new CameraDevice(d.Id, d.Name)).ToList();
+            return devices.Where(d => !d.Name.Equals("ZSir Camera", StringComparison.OrdinalIgnoreCase) &&
+                !d.Id.Contains("ae0d4d1a-4d9d-4326-b45f-efac475230fe", StringComparison.OrdinalIgnoreCase))
+                .Select(d => new CameraDevice(d.Id, d.Name)).ToList();
         } catch (COMException ex) { throw new IOException("无法检测共享摄像头：" + ex.Message, ex); }
     }
     internal static async Task<List<CameraFormat>> FormatsAsync(string tools, CameraDevice device)

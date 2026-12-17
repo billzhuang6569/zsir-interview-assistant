@@ -94,6 +94,21 @@ public partial class MainWindow : Window, IRecordingHost
     }
     void CloseClick(object sender, RoutedEventArgs e) => Close();
     async void RecordClick(object sender, RoutedEventArgs e) { if (Controller.IsRecording) await Controller.StopRecordingAsync(); else if (!Controller.IsBusy) await Controller.StartRecordingAsync(); }
+    async void ShareClick(object sender, RoutedEventArgs e)
+    {
+        if (!Controller.Sharing)
+        {
+            if (!Controller.CameraInstalled)
+            {
+                MessageBox.Show(this, "请先在解压目录中以管理员身份运行 Camera 文件夹内的 Install-Camera.cmd，重启飞书后再试。普通录制不需要安装。", "需要安装 ZSir Camera");
+                return;
+            }
+            if (MessageBox.Show(this, "先在飞书中关闭实体摄像头。开启后，飞书请选择 ZSir Camera。其他本机应用也可读取此画面。停止录制后仍会共享，直到你结束共享或退出助手。", "开启 1080p 人像共享？",
+                MessageBoxButton.OKCancel, MessageBoxImage.Information) != MessageBoxResult.OK) return;
+        }
+        await Controller.ToggleSharingAsync();
+    }
+    async void ReleaseCameraClick(object sender, RoutedEventArgs e) => await Controller.ReleaseCameraAsync();
     void ModeClick(object sender, RoutedEventArgs e) { Controller.SetMode((string)((RadioButton)sender).Tag); UpdateDesktopCaption(); }
     void TogglePreviewClick(object sender, RoutedEventArgs e) => Controller.TogglePreview();
     void FolderClick(object sender, RoutedEventArgs e) => Controller.OpenMaterialFolder();
@@ -111,7 +126,7 @@ public partial class MainWindow : Window, IRecordingHost
         dialog.Closed += (_, _) => { settings = null; Controller.SetSettingsOpen(false); Controller.ApplyCaptureVisibility(); UpdateDesktopCaption(); };
         return dialog;
     }
-    void UpdateDesktopCaption() => DesktopTile.Caption = Controller.Options.SystemAudio ? "桌面 · 系统声音" : "桌面 · 无声音";
+    void UpdateDesktopCaption() => DesktopTile.Caption = Controller.Options.Mode == "meeting" ? (Controller.Options.SystemAudio ? "桌面 · 系统声音 · 独立话筒" : "桌面 · 独立话筒") : Controller.Options.SystemAudio ? "桌面 · 系统声音" : "桌面 · 无声音";
     bool IRecordingHost.ApplyCaptureVisibility(bool stealth)
     {
         bool result = Handle != IntPtr.Zero && CaptureVisibility.Apply(Handle, stealth);
@@ -146,11 +161,23 @@ public partial class MainWindow : Window, IRecordingHost
     }
     void IRecordingHost.ResetIdle() => Edge.ResetIdle();
     void IRecordingHost.TickEdge() => Edge.Tick();
-    void OnClosing(object? sender, CancelEventArgs e)
+    bool closingAfterShare;
+    async void OnClosing(object? sender, CancelEventArgs e)
     {
-        if (!Controller.IsBusy) return;
+        if (closingAfterShare) return;
+        if (Controller.IsBusy)
+        {
+            e.Cancel = true;
+            if (!Controller.Automation) MessageBox.Show(this, "请先停止录制并等待保存完成，再关闭窗口。", "正在处理素材");
+            return;
+        }
+        if (!Controller.Sharing) return;
         e.Cancel = true;
-        if (!Controller.Automation) MessageBox.Show(this, "请先停止录制并等待保存完成，再关闭窗口。", "正在处理素材");
+        if (MessageBox.Show(this, "退出会结束共享，使用 ZSir Camera 的飞书画面将中断。确定退出？", "仍在共享摄像头",
+            MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        await Controller.CloseSharingAsync();
+        closingAfterShare = true;
+        _ = Dispatcher.BeginInvoke(new Action(Close));
     }
     IntPtr WindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled) { Controller.HandleSystemMessage(message, wParam); return IntPtr.Zero; }
     internal IDisposable ScaleForLayoutTest(double factor) => SmokeTest.ScaleForLayoutTest(this, factor);

@@ -13,7 +13,7 @@ final class RecordingCoreChecks {
 
     func checkSessionCoordinator() throws {
         try runCaptureEngineCheck("--check-session-coordinator", name: "session coordinator")
-        print("PASS: video interruption preserves recording, recovery cancels the old deadline, and a sustained interruption stops recording")
+        print("PASS: video interruption preserves recording, recovery cancels the old deadline, and a sustained interruption leaves healthy tracks running")
     }
 
     private func runCaptureEngineCheck(_ argument: String, name: String) throws {
@@ -195,6 +195,13 @@ final class RecordingCoreChecks {
     }
 
     func testDelayedCommonStartupEpoch() async throws {
+        var soundFirst = RecordingStartup(sources: ["camera", "desktop"])
+        soundFirst.offer(try audioSample(at: CMTime(value: 42, timescale: 1)), source: "camera", video: false)
+        expect(!soundFirst.ready)
+        let partial = try soundFirst.activate(allowPartial: true)
+        expectEqual(partial.epoch.seconds, 42)
+        expectEqual(partial.audio["camera"]?.count, 1)
+        expect(partial.video.isEmpty)
         var dark = RecordingStartup(sources: ["camera"])
         let darkSource = try videoSample(at: .zero, width: 64, height: 36, pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         for frame in 0..<8 {
@@ -297,6 +304,127 @@ final class RecordingCoreChecks {
         }
     }
 
+    func testSoundWithoutCamera() async throws {
+        let root = try temporaryFolder()
+        let folder = try TakeFiles.create(in: root)
+        let track = RecordingTrack(url: folder.appendingPathComponent("camera.mp4"), epoch: .zero)
+        for n in 0..<90 {
+            // The source clock is 0.7 samples ahead of the 48 kHz grid.
+            let pts = CMTime(value: Int64(n * 16000 + 7), timescale: 480000)
+            try track.append(audioSample(at: pts, tone: true), isVideo: false)
+        }
+        let result = await withCheckedContinuation { c in
+            track.finish { c.resume(returning: $0) }
+        }
+        if case .success = result { throw RecordingError("Missing camera was reported as a complete movie") }
+        expectEqual(track.audioSamples, 90)
+        expectEqual(track.snapshot.insertedAudioFrames, 0)
+        expectEqual(track.snapshot.trimmedAudioFrames, 0)
+        let copy = try await RecordingRecovery.recover(try unwrap(RecordingRecovery.scan(root: root).first))
+        expectEqual(copy.files.map { $0.lastPathComponent }, ["camera-audio.mp4"])
+        expect(copy.errors.isEmpty)
+        let length = try await AVURLAsset(url: copy.files[0]).load(.duration).seconds
+        expect(abs(length - 3) < 0.05)
+        print("PASS: camera absent, 90 fractional-phase packets, no fractional silence or repeated trims, audio-only recovery decodes")
+    }
+
+    func testLongSoundGap() async throws {
+        let root = try temporaryFolder()
+        let take = try TakeFiles.create(in: root)
+        let track = RecordingTrack(url: take.appendingPathComponent("camera.mp4"), epoch: .zero)
+        for n in 0..<120 {
+            let time = CMTime(value: Int64(n + (n >= 60 ? 9000 : 0)), timescale: 30)
+            try track.append(audioSample(at: time, tone: true), isVideo: false)
+        }
+        let result = await withCheckedContinuation { c in track.finish { c.resume(returning: $0) } }
+        if case .success = result { throw RecordingError("Long audio interruption cannot be a complete movie") }
+        expectEqual(track.snapshot.audioGaps, [[2, 302]])
+        expectEqual(track.audioSamples, 120)
+        expectEqual(track.snapshot.insertedAudioFrames, 0)
+        let copy = try await RecordingRecovery.recover(try unwrap(RecordingRecovery.scan(root: root).first))
+        expect(copy.errors.isEmpty)
+        expectEqual(copy.files.map { $0.lastPathComponent }.sorted(), ["camera-audio-at-302000000us.mp4", "camera-audio.mp4"])
+        for file in copy.files {
+            let seconds = try await AVURLAsset(url: file).load(.duration).seconds
+            expect(abs(seconds - 2) < 0.05)
+        }
+        print("PASS: 300s microphone gap, two decodable clips at 0s and 302s, 120 packets retained")
+    }
+
+    func testSoundDuringVideoBlock(withGap: Bool = false) async throws {
+        let root = try temporaryFolder()
+        let folder = try TakeFiles.create(in: root)
+        let output = folder.appendingPathComponent("camera.mp4")
+        let track = RecordingTrack(url: output, epoch: .zero)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        for n in 0..<150 {
+            if withGap {
+                if n == 30 { track.setReducedRate(true) }
+                if n == 120 { track.setReducedRate(false) }
+            } else if n == 30 { await track.blockOwnerForCheck(until: release) }
+            let time = CMTime(value: Int64(n), timescale: 30)
+            try track.append(videoSample(at: time), isVideo: true)
+            if !withGap || !(45..<69).contains(n) {
+                try track.append(audioSample(at: time, tone: [15, 105, 135].contains(n)), isVideo: false)
+            }
+            try track.advance(to: time)
+            try await Task.sleep(nanoseconds: 33_333_333)
+            if n == 119 { release.signal() }
+        }
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            track.finish(at: CMTime(value: 5, timescale: 1)) { c.resume(with: $0) }
+        }
+        if withGap {
+            let gaps = track.snapshot.audioGaps
+            expectEqual(gaps.count, 1)
+            expect(abs(gaps[0][0] - 1.5) < 0.001 && abs(gaps[0][1] - 2.3) < 0.001)
+            expect((95...110).contains(track.videoSamples))
+        }
+        guard track.droppedAudio == 0, track.audioSamples == (withGap ? 126 : 150) else {
+            throw RecordingError("blocked video lost \(track.droppedAudio) packets; wrote \(track.audioSamples) of 150")
+        }
+        let asset = AVURLAsset(url: output)
+        let audio = try unwrap(try await asset.loadTracks(withMediaType: .audio).first)
+        let reader = try AVAssetReader(asset: asset)
+        let pcm = AVAssetReaderTrackOutput(track: audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false
+        ])
+        reader.add(pcm)
+        expect(reader.startReading())
+        var markers: [Double] = []
+        while let sample = pcm.copyNextSampleBuffer() {
+            let buffer = try unwrap(CMSampleBufferGetDataBuffer(sample))
+            let size = CMBlockBufferGetDataLength(buffer)
+            var samples = [Int16](repeating: 0, count: size / 2)
+            expectEqual(samples.withUnsafeMutableBytes {
+                CMBlockBufferCopyDataBytes(buffer, atOffset: 0, dataLength: size, destination: $0.baseAddress!)
+            }, noErr)
+            let time = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            if let first = samples.firstIndex(where: { abs(Int($0)) > 4000 }) {
+                let onset = time + Double(first / 2) / 48_000
+                if onset - (markers.last ?? -1) > 0.2 { markers.append(onset) }
+            }
+        }
+        guard reader.status == .completed, markers.count == 3,
+              zip(markers, [0.5, 3.5, 4.5]).allSatisfy({ abs($0 - $1) < 0.08 }) else {
+            throw RecordingError("Unexpected tone times \(markers)")
+        }
+        if withGap {
+            print("PASS: 30/15/30 fps, \(track.videoSamples) frames, 800ms missing PCM, decoded tones at \(markers)")
+            return
+        }
+        print("PASS: 3s blocked video, 150 PCM packets, decoded tones at \(markers)")
+        for bad in ["", "{"] {
+            if !bad.isEmpty { try Data(bad.utf8).write(to: folder.appendingPathComponent("report.json")) }
+            guard try RecordingRecovery.scan(root: root).count == 1 else { throw RecordingError("Lost media with missing or invalid report") }
+        }
+        let result = try await RecordingRecovery.recover(try unwrap(RecordingRecovery.scan(root: root).first))
+        expect(result.errors.isEmpty && !result.files.isEmpty)
+        print("PASS: recovery with missing and damaged report")
+    }
+
     func testIndependentBoundedTracks() async throws {
         let root = try temporaryFolder()
         let blocked = RecordingTrack(url: root.appendingPathComponent("blocked.mp4"), epoch: .zero, includesAudio: false)
@@ -304,8 +432,8 @@ final class RecordingCoreChecks {
         let release = DispatchSemaphore(value: 0)
         await blocked.blockOwnerForCheck(until: release)
         for frame in 0..<91 { try blocked.append(videoSample(at: CMTime(value: Int64(frame), timescale: 30)), isVideo: true) }
-        expectEqual(blocked.snapshot.ingressQueueDepth, 90)
-        expectEqual(blocked.snapshot.ingressQueueHighWaterMark, 90)
+        expectEqual(blocked.snapshot.ingressQueueDepth, 4)
+        expectEqual(blocked.snapshot.ingressQueueHighWaterMark, 4)
         expectEqual(blocked.snapshot.error, nil)
         // The healthy owner must continue encoding while its sibling is blocked.
         for frame in 0..<30 {
@@ -321,11 +449,11 @@ final class RecordingCoreChecks {
         }
         release.signal()
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            blocked.finish(at: CMTime(value: 5, timescale: 30)) { c.resume(with: $0) }
+            blocked.finish(at: CMTime(value: 91, timescale: 30)) { c.resume(with: $0) }
         }
-        expectEqual(blocked.diagnostics.backpressureFrames, 1)
+        expectEqual(blocked.diagnostics.backpressureFrames, 87)
         expectEqual(blocked.videoSamples, 4)
-        expectEqual(blocked.firstVideoSeconds, 1.0 / 30.0)
+        expectEqual(blocked.firstVideoSeconds, 87.0 / 30.0)
         expectEqual(healthy.videoSamples, 30)
         let asset = AVURLAsset(url: root.appendingPathComponent("healthy.mp4"))
         let tracks = try await asset.loadTracks(withMediaType: .video)
@@ -429,14 +557,14 @@ final class RecordingCoreChecks {
             try writer.advance(to: CMTime(value: 149, timescale: 30))
         } validate: { writer in
             writer.droppedVideo > 0 && writer.diagnostics.backpressureFrames >= 60 &&
-                writer.diagnostics.queueHighWaterMark == 90 && writer.diagnostics.writtenFrames > 0
+                writer.diagnostics.queueHighWaterMark == 4 && writer.diagnostics.writtenFrames > 0
         }
         await checkPressure("E (advance debt)", end: CMTime(value: 121, timescale: 30)) { writer in
             try writer.append(checks.videoSample(at: .zero), isVideo: true)
             try writer.advance(to: CMTime(value: 120, timescale: 30))
         } validate: { writer in
-            writer.diagnostics.writtenFrames > 0 && writer.diagnostics.lateFrames == 31 &&
-                writer.diagnostics.scheduledFrames == 90
+            writer.diagnostics.writtenFrames > 0 && writer.diagnostics.lateFrames == 117 &&
+                writer.diagnostics.scheduledFrames == 4
         }
         await checkPressure("F (writer readiness baseline)", end: CMTime(value: 200, timescale: 30)) { writer in
             for frame in 0..<200 {
@@ -733,12 +861,16 @@ final class RecordingCoreChecks {
         defer { withExtendedLifetime(lease) {} }
         try TakeFiles.writeReport(["state": "recording"], in: folder)
         let writer = MovieWriter(url: folder.appendingPathComponent("desktop.mp4"), epoch: .zero)
+        let camera = RecordingTrack(url: folder.appendingPathComponent("camera.mp4"), epoch: .zero)
         for frame in 0..<1800 {
             let time = CMTime(value: Int64(frame), timescale: 30)
             if frame == 0 { try writer.append(videoSample(at: time), isVideo: true) }
 
             try writer.advance(to: time)
             try writer.append(audioSample(at: time), isVideo: false)
+            if frame == 0 { try camera.append(videoSample(at: time), isVideo: true) }
+            try camera.advance(to: time)
+            try camera.append(audioSample(at: time, tone: frame % 30 == 0), isVideo: false)
             if frame == 750 { try Data().write(to: folder.appendingPathComponent("ready")) }
             try await Task.sleep(nanoseconds: 33_333_333)
         }
@@ -768,9 +900,14 @@ final class RecordingCoreChecks {
         expectEqual(candidates.count, 1)
         let result = try await RecordingRecovery.recover(candidates[0])
         guard result.errors.isEmpty else { throw RecordingError(result.errors.joined(separator: "; ")) }
-        expectEqual(result.files.count, 1)
+        let combined = try unwrap(result.files.first { $0.lastPathComponent == "camera.mp4" })
+        try await RecordingRecovery.validate(combined)
+        let audioDuration = try await unwrap(try await AVURLAsset(url: combined).loadTracks(withMediaType: .audio).first).load(.timeRange).duration.seconds
+        expectGreater(audioDuration, 18)
+        print("PASS: recovered independent audio after SIGKILL, seconds", audioDuration)
         expectEqual(try Data(contentsOf: source), original)
-        let duration = try await AVURLAsset(url: result.files[0]).load(.duration).seconds
+        let restored = try unwrap(result.files.first { $0.lastPathComponent == "desktop.mp4" })
+        let duration = try await AVURLAsset(url: restored).load(.duration).seconds
         expectGreater(duration, 1)
         expectLess(duration, 26)
         expectEqual(try RecordingRecovery.scan(root: root).count, 0)
@@ -809,7 +946,7 @@ final class RecordingCoreChecks {
         return try unwrap(sample)
     }
 
-    private func audioSample(at time: CMTime, nonInterleaved: Bool = false) throws -> CMSampleBuffer {
+    private func audioSample(at time: CMTime, nonInterleaved: Bool = false, tone: Bool = false) throws -> CMSampleBuffer {
         var description = AudioStreamBasicDescription(mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | (nonInterleaved ? kAudioFormatFlagIsNonInterleaved : 0),
             mBytesPerPacket: nonInterleaved ? 2 : 4, mFramesPerPacket: 1, mBytesPerFrame: nonInterleaved ? 2 : 4, mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0)
@@ -822,6 +959,12 @@ final class RecordingCoreChecks {
             dataLength: 6400, flags: 0, blockBufferOut: &block), noErr)
         let data = try unwrap(block)
         expectEqual(CMBlockBufferFillDataBytes(with: 0, blockBuffer: data, offsetIntoDestination: 0, dataLength: 6400), noErr)
+        if tone {
+            let stereo = (0..<3200).map { Int16(18000 * sin(Double($0 / 2) * .pi / 24)) }
+            expectEqual(stereo.withUnsafeBytes {
+                CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: data, offsetIntoDestination: 0, dataLength: $0.count)
+            }, noErr)
+        }
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000), presentationTimeStamp: time, decodeTimeStamp: .invalid)
         var size = 4
         var sample: CMSampleBuffer?
@@ -919,6 +1062,10 @@ func unwrap<T>(_ value: T?) throws -> T {
             try await checks.testDesktop5KPreservesPixels()
             return
         }
+        if CommandLine.arguments.contains("--recovery-only") {
+            try await checks.testKilledProcessRecoveryPreservesOriginal()
+            return
+        }
         if CommandLine.arguments.contains("--prepared-start-only") {
             try await checks.testEncoderPreparationBeforeEpoch()
             return
@@ -949,6 +1096,11 @@ func unwrap<T>(_ value: T?) throws -> T {
             try await RecordingCoreChecks.checkFaultInjection()
             return
         }
+        try await checks.testLongSoundGap()
+        try await checks.testSoundWithoutCamera()
+        try await checks.testSoundDuringVideoBlock()
+        try await checks.testSoundDuringVideoBlock(withGap: true)
+        if CommandLine.arguments.contains("--audio-pressure-only") { return }
         try checks.checkAudioSessionIsolation()
         try checks.checkSessionCoordinator()
         try await checks.testDesktop5KPreservesPixels()

@@ -51,10 +51,11 @@ public final class MovieWriter {
     public private(set) var firstVideoAppendSeconds: Double = 0
     public private(set) var firstAudioAppendSeconds: Double = 0
 
-    public init(url: URL, epoch: CMTime, videoBitRate: Int = 12_000_000, includesAudio: Bool = true) {
+    public init(url: URL, epoch: CMTime, videoBitRate: Int = 12_000_000, includesAudio: Bool = true, frameBudget: Int = 4) {
         precondition(videoBitRate > 0)
         self.videoBitRate = videoBitRate
         self.includesAudio = includesAudio
+        self.videoFrameBudget = max(1, frameBudget)
         self.url = url
         self.epoch = epoch
     }
@@ -62,7 +63,8 @@ public final class MovieWriter {
     public private(set) var diagnostics = RecordingDiagnostics()
     /// Synthetic diagnostics only. Neither delay changes media timing or readiness.
     public var faultInjection = FaultInjection()
-    private let videoFrameBudget = 90
+    private let videoFrameBudget: Int
+    var halfRate = false
     private var pendingVideo: [CMSampleBuffer] = []
     private var pendingAudio: [CMSampleBuffer] = []
     private var nextFrame: Int64?
@@ -132,6 +134,12 @@ public final class MovieWriter {
             nextFrame = index
         }
         while index <= boundary {
+            // Keep PTS on the original grid. Do not encode duplicate ticks while throttled.
+            if halfRate && index % 2 != 0 && videoSamples > 0 {
+                index += 1
+                nextFrame = index
+                continue
+            }
             let tick = CMTimeAdd(epoch, CMTime(value: index, timescale: 30))
             while let first = pendingVideo.first, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(first), tick) <= 0 {
                 lastVideo = pendingVideo.removeFirst()
@@ -434,8 +442,7 @@ public enum MediaClock {
         guard skip < count else { return nil }
         let remaining = count - Int(skip)
         guard skip >= 0, skip <= Int32.max, remaining <= Int32.max,
-              let format = AVAudioFormat(streamDescription: asbd),
-              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(remaining)) else {
+              let pcm = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(cmAudioFormatDescription: description), frameCapacity: AVAudioFrameCount(remaining)) else {
             throw RecordingError("音频起点裁剪尺寸无效")
         }
         pcm.frameLength = AVAudioFrameCount(remaining)

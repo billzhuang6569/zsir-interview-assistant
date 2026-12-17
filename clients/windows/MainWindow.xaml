@@ -125,13 +125,18 @@
             <ColumnDefinition Width="2"/>
             <ColumnDefinition/>
             <ColumnDefinition Width="2"/>
+            <ColumnDefinition Width="1.5*"/>
+            <ColumnDefinition Width="2"/>
             <ColumnDefinition/>
           </Grid.ColumnDefinitions>
           <RadioButton Style="{StaticResource Segment}" Content="摄像头" IsChecked="{Binding CameraSelected, Mode=OneWay}" Tag="camera" Click="ModeClick"/>
           <RadioButton Grid.Column="2" Style="{StaticResource Segment}" Content="桌面" IsChecked="{Binding DesktopSelected, Mode=OneWay}" Tag="desktop" Click="ModeClick"/>
           <RadioButton Grid.Column="4" Style="{StaticResource Segment}" Content="摄像头+桌面" IsChecked="{Binding BothSelected, Mode=OneWay}" Tag="both" Click="ModeClick"/>
+          <RadioButton Grid.Column="6" Style="{StaticResource Segment}" Content="会议" ToolTip="录桌面和独立话筒，可录系统声音。摄像头留给飞书等会议软件。" IsChecked="{Binding MeetingSelected, Mode=OneWay}" Tag="meeting" Click="ModeClick"/>
         </Grid>
       </Border>
+      <Button Visibility="{Binding ShowShareButton, Converter={StaticResource Visible}}" IsEnabled="{Binding CanToggleSharing}" Style="{StaticResource Link}" Margin="0,0,0,10" Click="ShareClick" Content="{Binding ShareButton}" ToolTip="先开高清共享，再在飞书选择 ZSir Camera。停止录制不会结束共享。"/>
+      <Button Visibility="{Binding CanReleaseCamera, Converter={StaticResource Visible}}" Style="{StaticResource Link}" Margin="0,0,0,10" Click="ReleaseCameraClick" Content="释放摄像头给会议 · 本次停止录人像" ToolTip="保留已录人像，话筒等其余轨道继续。下次录制可重新开启。"/>
       <Grid Height="18" Margin="0,0,0,12">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="Auto"/>
@@ -151,8 +156,8 @@
           <ColumnDefinition Width="{Binding TileGap}"/>
           <ColumnDefinition Width="{Binding DesktopColumn}"/>
         </Grid.ColumnDefinitions>
-        <local:PreviewTile x:Name="CameraTile" Caption="摄像头 · 话筒" Image="{Binding CameraImage}" EmptyText="{Binding CameraMessage}" ShowRetry="{Binding CameraRetry}" ShowMeter="{Binding CameraAvailable}" Level="{Binding MicLevel}" Recording="{Binding IsRecording}" Ratio="{Binding PreviewRatio}" Visibility="{Binding IncludesCamera, Converter={StaticResource Visible}}" RetryRequested="RetryCamera"/>
-        <local:PreviewTile x:Name="DesktopTile" Grid.Column="2" Glyph="&#xE7F4;" EmptyGlyph="&#xE7F4;" Image="{Binding DesktopImage}" Ratio="{Binding PreviewRatio}" Recording="{Binding IsRecording}" Visibility="{Binding IncludesDesktop, Converter={StaticResource Visible}}"/>
+        <local:PreviewTile x:Name="CameraTile" Caption="摄像头 · 话筒" Image="{Binding CameraImage}" EmptyText="{Binding CameraMessage}" ShowRetry="{Binding CameraRetry}" ShowMeter="{Binding ShowMicLevel}" Level="{Binding MicLevel}" Recording="{Binding CameraRecording}" Ratio="{Binding PreviewRatio}" Visibility="{Binding IncludesCamera, Converter={StaticResource Visible}}" RetryRequested="RetryCamera"/>
+        <local:PreviewTile x:Name="DesktopTile" ShowMeter="{Binding MeetingSelected}" Level="{Binding MicLevel}" Grid.Column="2" Glyph="&#xE7F4;" EmptyGlyph="&#xE7F4;" Image="{Binding DesktopImage}" Ratio="{Binding PreviewRatio}" Recording="{Binding IsRecording}" Visibility="{Binding IncludesDesktop, Converter={StaticResource Visible}}"/>
       </Grid>
       <Grid>
         <Grid.ColumnDefinitions>

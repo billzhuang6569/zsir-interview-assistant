@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tools_tag:
-        description: Draft release containing the pinned recording tools archive
+        description: Draft release with pinned recording-tools-win-x64.zip and camera-win-x64.zip
         required: true
         type: string
 
@@ -38,7 +38,17 @@ jobs:
       - name: Build package and execute bundled media checks
         shell: pwsh
         run: |
-          ./script/package-windows.ps1 -Architecture '${{ matrix.architecture }}' -ToolsArchive "$env:RUNNER_TEMP/recording-tools-win-x64.zip"
+          $options = @{}
+          if ('${{ matrix.architecture }}' -eq 'x64') {
+            gh release download $env:TOOLS_TAG --repo $env:GITHUB_REPOSITORY --pattern camera-win-x64.zip --dir $env:RUNNER_TEMP
+            if ($LASTEXITCODE -ne 0) { throw 'Camera download failed' }
+            $archive = Join-Path $env:RUNNER_TEMP 'camera-win-x64.zip'
+            $expected = (Get-Content clients/windows/camera-win-x64.sha256 -Raw).Trim().Split(' ')[0]
+            if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Camera archive checksum mismatch' }
+            $options.CameraBuild = Join-Path $env:RUNNER_TEMP 'camera'
+            Expand-Archive -LiteralPath $archive -DestinationPath $options.CameraBuild
+          }
+          ./script/package-windows.ps1 @options -Architecture '${{ matrix.architecture }}' -ToolsArchive "$env:RUNNER_TEMP/recording-tools-win-x64.zip"
       - name: Check native Windows camera pipe and cancellation
         if: matrix.architecture == 'x64'
         shell: pwsh

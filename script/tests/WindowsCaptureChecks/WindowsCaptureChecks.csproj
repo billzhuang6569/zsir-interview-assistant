@@ -8,5 +8,7 @@
   <ItemGroup>
     <Compile Include="../../../clients/windows/CameraFramePipe.cs" Link="CameraFramePipe.cs" />
     <Compile Include="../../../clients/windows/RecoveryTrack.cs" Link="RecoveryTrack.cs" />
+    <Compile Include="../../../clients/windows/Loopback.cs" Link="Loopback.cs" />
+    <Compile Include="../../../clients/windows/CoreAudio.cs" Link="CoreAudio.cs" />
   </ItemGroup>
 </Project>

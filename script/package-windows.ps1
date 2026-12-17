@@ -1,4 +1,4 @@
-param([string]$OutputRoot, [ValidateSet("x64", "arm64")][string]$Architecture="x64", [Parameter(Mandatory=$true)][string]$ToolsArchive)
+param([string]$OutputRoot, [ValidateSet("x64", "arm64")][string]$Architecture="x64", [Parameter(Mandatory=$true)][string]$ToolsArchive, [string]$CameraBuild)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 $rid='win-'+$Architecture
@@ -67,6 +67,15 @@ foreach($framework in $frameworks){
     $files=@(Get-ChildItem $pack -File|Where-Object {$_.Name -match '^(LICENSE|THIRD-PARTY|THIRD.PARTY)'})
     if(!$files){throw "Runtime license files not found: $pack"}
     $files|Copy-Item -Destination $notice
+}
+if($CameraBuild){
+    if($Architecture -ne 'x64'){throw 'The DirectShow bridge requires the x64 Windows package'}
+    $camera=Join-Path $stage 'Camera'
+    New-Item -ItemType Directory -Path $camera | Out-Null
+    foreach($file in @('ZSirCamera64.dll','ZSirCamera32.dll','softcam-LICENSE.txt','Microsoft-LICENSE.txt')){
+        Copy-Item -LiteralPath (Join-Path $CameraBuild $file) -Destination $camera
+    }
+    Copy-Item (Join-Path $root 'clients\windows\bridge\*-Camera.cmd') -Destination $camera
 }
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE.txt')
 [IO.File]::WriteAllText((Join-Path $stage 'README.txt'), (Get-Content (Join-Path $root 'clients\windows\INSTALL.md') -Raw -Encoding UTF8), (New-Object Text.UTF8Encoding $true))

@@ -13,9 +13,9 @@
           <StackPanel>
             <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
               <TextBlock Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Control}}" Text="&#xE714;" Style="{StaticResource Icon}" Margin="0,0,8,0"/>
-              <TextBlock Foreground="{StaticResource Ink}" Text="摄像头 · 话筒" FontSize="13" FontWeight="SemiBold"/>
+              <TextBlock x:Name="InputTitle" Foreground="{StaticResource Ink}" Text="摄像头 · 话筒" FontSize="13" FontWeight="SemiBold"/>
             </StackPanel>
-            <Grid Margin="0,0,0,12">
+            <Grid x:Name="CameraPicker" Margin="0,0,0,12">
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="76"/>
                 <ColumnDefinition Width="10"/>
@@ -43,6 +43,7 @@
               <ProgressBar x:Name="MicLevel" Grid.Column="2" VerticalAlignment="Center" AutomationProperties.Name="输入电平"/>
             </Grid>
             <TextBlock x:Name="CameraState" Style="{StaticResource Hint}" Visibility="Collapsed" Margin="0,8,0,0"/>
+            <Button x:Name="CameraSharing" Style="{StaticResource Link}" Content="Windows 相机设置 · 高级选项中可查看多应用共享" Visibility="Collapsed" Margin="0,6,0,0" Click="CameraSharingClick"/>
             <Button x:Name="Privacy" Style="{StaticResource Link}" Content="打开 Windows 隐私设置" Visibility="Collapsed" Margin="0,6,0,0" Click="PrivacyClick"/>
           </StackPanel>
         </Border>

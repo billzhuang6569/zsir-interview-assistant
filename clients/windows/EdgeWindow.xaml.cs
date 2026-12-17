@@ -5,6 +5,7 @@ using System.Windows.Automation;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace ZSirCapture;
@@ -15,6 +16,7 @@ public partial class EdgeWindow : Window
     readonly DispatcherTimer animation;
     double lastInteraction;
     bool breathing;
+    bool? lastDegraded;
     internal bool IsDocked { get; private set; }
     internal bool Excluded { get; private set; }
     internal IntPtr Handle => new WindowInteropHelper(this).Handle;
@@ -63,13 +65,30 @@ public partial class EdgeWindow : Window
         var controller = main.Controller;
         if (!controller.IsRecording || controller.LastError != null || !main.IsEnabled)
         { if (IsDocked) Reveal(false); ResetIdle(); return; }
-        RevealButton.ToolTip = $"正在录制 {controller.Timecode} · 点击展开";
-        AutomationProperties.SetName(RevealButton, $"正在录制 {controller.Timecode}，展开录制窗口");
+        bool degraded = controller.ViewModel.IsDegraded;
+        string? warning = controller.CurrentRecorder?.ActiveWarning;
+        RevealButton.ToolTip = degraded
+            ? $"正在录制（有提醒）{controller.Timecode} · {warning ?? controller.ViewModel.Detail} · 点击展开"
+            : $"正在录制 {controller.Timecode} · 点击展开";
+        AutomationProperties.SetName(RevealButton, degraded
+            ? $"正在录制，有提醒：{warning ?? controller.ViewModel.Detail}，{controller.Timecode}，展开录制窗口"
+            : $"正在录制 {controller.Timecode}，展开录制窗口");
+        UpdateTone(degraded);
         if (!IsDocked && Now - lastInteraction >= 15 && main.WindowState != WindowState.Minimized)
         {
             if (controller.StealthInCapture && !Excluded) { ResetIdle(); return; }
-            Place(); IsDocked = true; Show(); main.Hide(); animation.Start(); UpdateMotion();
+            Place(); IsDocked = true; Show(); main.Hide(); animation.Start(); UpdateMotion(); UpdateTone(degraded);
         }
+    }
+    void UpdateTone(bool degraded)
+    {
+        if (lastDegraded == degraded) return;
+        RevealButton.ApplyTemplate();
+        if (RevealButton.Template.FindName("Dot", RevealButton) is Ellipse dot)
+            dot.Fill = (Brush)FindResource(degraded ? "Warn" : "Accent");
+        if (RevealButton.Template.FindName("Halo", RevealButton) is Ellipse halo)
+            halo.Fill = new SolidColorBrush(degraded ? Color.FromArgb(0x40, 0xF0, 0xA6, 0x40) : Color.FromArgb(0x40, 0xEF, 0x6A, 0x3A));
+        lastDegraded = degraded;
     }
     void Place()
     {

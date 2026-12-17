@@ -7,7 +7,8 @@ internal sealed class RecordingOptions
     public string CameraId { get; set; } = "";
     public string MicrophoneId { get; set; } = "";
     internal bool IncludesCamera => Mode is "camera" or "both";
-    internal bool IncludesDesktop => Mode is "desktop" or "both";
+    internal bool IncludesDesktop => Mode is "desktop" or "both" or "meeting";
+    internal bool IncludesMicrophone => IncludesCamera || Mode == "meeting";
     public string ScreenId { get; set; } = "";
     public string AudioId { get; set; } = "";
     public string Quality { get; set; } = "standard";
@@ -22,6 +23,12 @@ internal sealed class RecordingOptions
         double scale = Math.Min(1, (double)longestEdge / Math.Max(width, height));
         return (Math.Max(2, (int)(width * scale) / 2 * 2), Math.Max(2, (int)(height * scale) / 2 * 2));
     }
+    internal static int CameraBitRate(string quality) => quality switch
+    {
+        "compact" => 4_000_000,
+        "high" => 12_000_000,
+        _ => 8_000_000
+    };
     internal static int BitRate(string quality, int width, int height)
     {
         if (width < 2 || height < 2 || width > 32768 || height > 32768) throw new ArgumentOutOfRangeException(nameof(width));

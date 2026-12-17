@@ -195,15 +195,29 @@ internal static class SmokeTest
                 if (!window.Edge.IsDocked) throw new Exception("Fault take did not auto-hide");
                 interrupted.Encoder!.Kill(entireProcessTree: true);
                 var wait = Stopwatch.StartNew();
-                while (form.IsBusy && wait.Elapsed.TotalSeconds < 40) await Task.Delay(100);
-                if (form.IsBusy || form.LastError == null) throw new Exception("Encoder interruption was not reported and stopped");
+                while ((!interrupted.VideoIsolated || !form.ViewModel.IsDegraded) && wait.Elapsed.TotalSeconds < 12) await Task.Delay(100);
+                if (!form.IsRecording || !interrupted.VideoIsolated || !form.ViewModel.IsDegraded || !form.ViewModel.HasWarning)
+                    throw new Exception("Desktop encoder kill must isolate video and keep system audio recording with non-modal warning");
+                if (form.ViewModel.StatusTone != "Warning") throw new Exception("Degraded recording must display warning tone");
+                long audioFramesAfterKill = interrupted.AudioWrittenFrames;
+                await Task.Delay(2000);
+                if (!form.IsRecording || interrupted.AudioWrittenFrames <= audioFramesAfterKill)
+                    throw new Exception("System audio did not continue recording after desktop encoder exited");
+                report["desktopAudioContinuedAfterVideoKill"] = true;
+                await form.StopRecordingAsync();
+                if (form.IsBusy || form.LastError == null) throw new Exception("Stop after encoder isolation must finish and report needs_review");
                 if (!File.Exists(Path.Combine(form.LastFolder!, "desktop-video.mp4")) || !File.Exists(Path.Combine(form.LastFolder!, "system-audio.wav")))
                     throw new Exception("Interrupted source media was not preserved");
                 report["interruptedTake"] = form.LastFolder;
                 var recovered = await interrupted.ProbeAsync(Path.Combine(form.LastFolder!, "desktop-video.mp4"));
-                if (double.Parse(recovered.GetProperty("format").GetProperty("duration").GetString()!, CultureInfo.InvariantCulture) <= 0) throw new Exception("Interrupted video has no readable duration");
+                double interruptedVideoSeconds = double.Parse(recovered.GetProperty("format").GetProperty("duration").GetString()!, CultureInfo.InvariantCulture);
+                if (interruptedVideoSeconds <= 0) throw new Exception("Interrupted video has no readable duration");
+                var interruptedAudio = await interrupted.ProbeAsync(Path.Combine(form.LastFolder!, "system-audio.wav"));
+                double interruptedAudioSeconds = double.Parse(interruptedAudio.GetProperty("format").GetProperty("duration").GetString()!, CultureInfo.InvariantCulture);
+                if (interruptedAudioSeconds <= interruptedVideoSeconds + 0.5)
+                    throw new Exception($"System audio did not outlast killed desktop video: audio={interruptedAudioSeconds:0.000}, video={interruptedVideoSeconds:0.000}");
                 report["interruptedVideoReadable"] = true;
-                if (!window.IsVisible || window.Edge.IsDocked) throw new Exception("Encoder failure left window hidden");
+                if (!window.IsVisible || window.Edge.IsDocked) throw new Exception("Stop after encoder failure left window hidden");
                 report["encoderInterruptionHandled"] = true;
                 string recoveryRoot = Path.Combine(root, "recovery-check");
                 string recoveryTake = Path.Combine(recoveryRoot, "Take-fixture");
@@ -285,7 +299,7 @@ internal static class SmokeTest
                     if (!form.IsRecording) throw form.LastError ?? new Exception("Camera smoke start failed: " + mode);
                     var session = form.CurrentRecorder!;
                     await Task.Delay(8000);
-                    session.CheckHealth();
+                    if (await session.CheckHealthAsync() is string fatalHealth) throw new Exception("Healthy camera take failed health check: " + fatalHealth);
                     await form.StopRecordingAsync();
                     if (form.LastError != null) throw form.LastError;
                     string folder = form.LastFolder!;
@@ -338,14 +352,27 @@ internal static class SmokeTest
                         var failedCamera = form.CurrentRecorder!;
                         await Task.Delay(2000);
                         failedCamera.CameraEncoder!.Kill(entireProcessTree: true);
-                        for (int i = 0; i < 200 && form.IsBusy; i++) await Task.Delay(200);
-                        if (form.IsRecording) await form.StopRecordingAsync("摄像头异常测试");
-                        if (form.IsBusy || form.LastError == null || failedCamera.CleanupPending) throw new Exception("Camera failure did not stop the whole Take");
+                        var cameraFaultWait = Stopwatch.StartNew();
+                        while ((failedCamera.CameraTrackRecorder?.VideoIsolated != true || !form.ViewModel.IsDegraded) && cameraFaultWait.Elapsed.TotalSeconds < 12) await Task.Delay(100);
+                        if (!form.IsRecording || failedCamera.CameraTrackRecorder?.VideoIsolated != true || failedCamera.VideoIsolated || !form.ViewModel.IsDegraded)
+                            throw new Exception("Camera encoder failure must isolate only camera video and keep desktop + microphone recording");
+                        long micFramesAfterKill = failedCamera.CameraTrackRecorder.AudioWrittenFrames;
+                        await Task.Delay(2000);
+                        if (!form.IsRecording || failedCamera.CameraTrackRecorder.AudioWrittenFrames <= micFramesAfterKill)
+                            throw new Exception("Camera microphone did not keep recording after camera video encoder exited");
+                        await form.StopRecordingAsync();
+                        if (form.IsBusy || form.LastError == null || failedCamera.CleanupPending) throw new Exception("Dual-track stop after camera isolation did not settle cleanly");
                         foreach (string raw in new[] { "desktop-video.mp4", "system-audio.wav", "camera-video.mp4", "microphone.wav" })
                             if ((raw != "system-audio.wav" || form.Options.SystemAudio) && !File.Exists(Path.Combine(failedCamera.Folder!, raw))) throw new Exception("Camera failure lost raw track: " + raw);
+                        string healthyDesktopMp4 = Path.Combine(failedCamera.Folder!, "desktop.mp4");
+                        if (!File.Exists(healthyDesktopMp4)) throw new Exception("Independent dual-track finalization failed to produce desktop.mp4");
+                        var desktopDecode = await NewRecorder(tools).RunAsync("ffmpeg.exe", ["-v", "error", "-xerror", "-i", healthyDesktopMp4, "-f", "null", "NUL"], TimeSpan.FromSeconds(30));
+                        if (desktopDecode.Code != 0) throw new Exception("Independently finalized desktop.mp4 failed decode: " + desktopDecode.Error);
+                        if (File.Exists(Path.Combine(failedCamera.Folder!, "camera.mp4")))
+                            throw new Exception("Long-gap camera track must preserve separate raw files rather than muxing truncated video");
                         using (var failedReport = JsonDocument.Parse(File.ReadAllText(Path.Combine(failedCamera.Folder!, "report.json"))))
                             if (failedReport.RootElement.GetProperty("state").GetString() != "needs_review") throw new Exception("Camera failure was reported as success");
-                        report["cameraFailureStopsBothAndPreservesRaw"] = true;
+                        report["cameraFailureIsolatesTrackAndKeepsDesktop"] = true;
                         string cameraRecoveryRoot = Path.Combine(root, "camera-recovery-check");
                         string cameraRecoveryTake = Path.Combine(cameraRecoveryRoot, "Take-dual-fixture");
                         Directory.CreateDirectory(cameraRecoveryTake);
@@ -574,7 +601,7 @@ internal static class SmokeTest
     static void CheckLayoutFixtures(string tools, string root, Dictionary<string, List<string>> failures)
     {
         foreach (double scale in new[] { 1.0, 1.25, 1.5, 2.0 })
-        foreach (string mode in new[] { "desktop", "camera", "both" })
+        foreach (string mode in new[] { "desktop", "camera", "both", "meeting" })
         {
             string prefix = $"{mode}@{scale:0.##}/";
             void Check(string surface, Action check) => RecordLayout(failures, prefix + surface, check);
@@ -796,7 +823,7 @@ internal static class SmokeTest
         var picture = (Image)tile.FindName("PictureImage");
         var empty = (FrameworkElement)tile.FindName("Empty");
         var meter = (FrameworkElement)tile.FindName("MicMeter");
-        if (picture.IsVisible != hasFrame || empty.IsVisible == hasFrame || meter.IsVisible != (hasFrame && tile.ShowMeter))
+        if (picture.IsVisible != hasFrame || empty.IsVisible == hasFrame || meter.IsVisible != tile.ShowMeter)
             throw new Exception($"Preview placeholder/meter state mismatch: {tile.Name}, frame={hasFrame}");
     }
     static void CheckLayout(FrameworkElement root)
@@ -927,6 +954,9 @@ internal static class SmokeTest
         if (model.StatusTone != "Busy") throw new Exception("Busy status tone lost");
         model.IsRecording = true;
         if (model.StatusTone != "Recording") throw new Exception("Recording status must take priority");
+        model.IsDegraded = true;
+        if (model.StatusTone != "Warning") throw new Exception("Degraded recording must report Warning tone");
+        model.IsDegraded = false;
         model.IsRecording = model.IsBusy = false; model.Mode = "desktop"; model.HasWarning = true;
         if (model.StatusTone != "Warning") throw new Exception("Non-camera errors must still warn in desktop mode");
     }

@@ -39,7 +39,7 @@ public partial class PreviewTile : UserControl
         bool hasFrame = Image != null;
         PictureImage.Visibility = hasFrame ? Visibility.Visible : Visibility.Collapsed;
         Empty.Visibility = hasFrame ? Visibility.Collapsed : Visibility.Visible;
-        MicMeter.Visibility = ShowMeter && hasFrame ? Visibility.Visible : Visibility.Collapsed;
+        MicMeter.Visibility = ShowMeter ? Visibility.Visible : Visibility.Collapsed;
         SetValue(MeterHeightPropertyKey, Math.Clamp(Level, 0, 100) * .26);
     }
 }

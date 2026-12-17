@@ -1,7 +1,7 @@
 import AVFoundation
 
-/// The coordinator owns this bounded barrier. No writer or Take clock starts
-/// until every selected video source has supplied a usable frame.
+/// Prefer a shared video epoch. After a bounded wait the coordinator may
+/// activate the available sources, including an audio-only start.
 public struct RecordingStartup {
     private let sources: Set<String>
     private var first: [String: CMSampleBuffer] = [:]
@@ -13,6 +13,7 @@ public struct RecordingStartup {
     public private(set) var videoFramesObserved: [String: Int] = [:]
     public init(sources: Set<String>) { precondition(!sources.isEmpty); self.sources = sources }
     public var latestVideo: [String: CMSampleBuffer] { latest }
+    package var hasAnySource: Bool { !latest.isEmpty || audio.values.contains { !$0.isEmpty } }
     public var ready: Bool { sources.allSatisfy { first[$0] != nil } }
 
     public mutating func offer(_ sample: CMSampleBuffer, source: String, video: Bool) {
@@ -45,8 +46,10 @@ public struct RecordingStartup {
         public let diagnostics: [String: Any]
     }
 
-    public func activate() throws -> Ready {
-        guard ready, let initial = latest.values.first else { throw RecordingError("所选源尚未全部收到首帧") }
+    public func activate(allowPartial: Bool = false) throws -> Ready {
+        guard ready || allowPartial, let initial = latest.values.first ?? audio.values.compactMap({ $0.first }).min(by: {
+            CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0), CMSampleBufferGetPresentationTimeStamp($1)) < 0
+        }) else { throw RecordingError("所选源尚未全部收到首帧") }
         let epoch = latest.values.reduce(CMSampleBufferGetPresentationTimeStamp(initial)) {
             CMTimeMaximum($0, CMSampleBufferGetPresentationTimeStamp($1))
         }
@@ -59,7 +62,11 @@ public struct RecordingStartup {
             // A delayed callback from another source must never make us fall
             // back to an arbitrarily old first image. All latest images are
             // eligible because the common epoch is their maximum timestamp.
-            let selected = latest[source]!
+            for sample in audio[source] ?? [] {
+                if let sample = try MediaClock.audioSample(sample, atOrAfter: epoch) { trimmed[source, default: []].append(sample) }
+                else { excluded[source, default: 0] += 1 }
+            }
+            guard let selected = latest[source] else { continue }
             let sourcePTS = CMSampleBufferGetPresentationTimeStamp(selected).seconds
             primed[source] = try MediaClock.videoSample(selected, at: epoch)
             var prime: [String: Any]?
@@ -73,10 +80,6 @@ public struct RecordingStartup {
             prime?["writerPTSSeconds"] = 0
             prime?["primedHostPTSSeconds"] = epoch.seconds
             primeSummaries[source] = prime
-            for sample in audio[source] ?? [] {
-                if let sample = try MediaClock.audioSample(sample, atOrAfter: epoch) { trimmed[source, default: []].append(sample) }
-                else { excluded[source, default: 0] += 1 }
-            }
         }
         return Ready(epoch: epoch, video: primed, audio: trimmed, diagnostics: [
             "epochValue": epoch.value, "epochTimescale": epoch.timescale,
